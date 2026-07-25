@@ -43,7 +43,7 @@
 namespace cppquic {
 
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 12;
+constexpr int VERSION_MINOR = 13;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -92,6 +92,10 @@ inline void PreciseSleep(std::chrono::microseconds duration) {
   PreciseSleepUntil(std::chrono::steady_clock::now() + duration);
 }
 
+/**
+ * @brief Type of self-signed certificate to generate automatically if none is
+ * provided.
+ */
 enum class SelfSignedCertType {
   ECDSA,  // Default: Modern, fast (prime256v1)
   RSA     // Legacy: 2048-bit RSA
@@ -1874,6 +1878,12 @@ enum class StreamState { Open, HalfClosedLocal, HalfClosedRemote, Closed };
  */
 class QuicStream {
  public:
+  /**
+   * @brief Constructs a new QuicStream.
+   * @param stream_id The unique identifier for the stream.
+   * @param initial_recv_window Initial receive flow-control window size in
+   * bytes.
+   */
   QuicStream(uint64_t stream_id, uint64_t initial_recv_window = 65536)
       : stream_id_(stream_id),
         recv_window_(initial_recv_window),
@@ -1881,28 +1891,53 @@ class QuicStream {
         max_send_offset_(65536),
         last_sent_max_recv_offset_(initial_recv_window) {}
 
+  /**
+   * @brief Checks if a MAX_STREAM_DATA frame should be sent.
+   * @return True if the receive window has drained enough to trigger a flow
+   * control update.
+   */
   bool ShouldSendMaxStreamData() {
     std::lock_guard<std::mutex> lock(mtx_);
     return max_recv_offset_ - last_sent_max_recv_offset_ >= recv_window_ / 4;
   }
 
+  /**
+   * @brief Updates the tracking offset for the last sent MAX_STREAM_DATA.
+   */
   void UpdateLastSentMaxRecvOffset() {
     std::lock_guard<std::mutex> lock(mtx_);
     last_sent_max_recv_offset_ = max_recv_offset_;
   }
 
+  /**
+   * @brief Gets the stream ID.
+   * @return The unique 64-bit stream identifier.
+   */
   uint64_t GetStreamId() const { return stream_id_; }
 
+  /**
+   * @brief Gets the current state of the stream.
+   * @return The StreamState value.
+   */
   StreamState GetState() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return state_;
   }
 
+  /**
+   * @brief Gets the maximum allowed send offset (flow control limit set by
+   * peer).
+   * @return The maximum byte offset allowed to be sent.
+   */
   uint64_t GetMaxSendOffset() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return max_send_offset_;
   }
 
+  /**
+   * @brief Updates the maximum send offset based on updates received from peer.
+   * @param max_offset The new maximum byte offset limit.
+   */
   void SetMaxSendOffset(uint64_t max_offset) {
     std::lock_guard<std::mutex> lock(mtx_);
     max_send_offset_ = std::max(max_send_offset_, max_offset);
@@ -1923,6 +1958,11 @@ class QuicStream {
     }
   }
 
+  /**
+   * @brief Appends string data to the stream send buffer.
+   * @param data The string to send.
+   * @param fin True if this is the final data for the stream.
+   */
   void AppendWriteData(const std::string &data, bool fin = false) {
     std::vector<uint8_t> bytes(data.begin(), data.end());
     AppendWriteData(bytes, fin);
@@ -2005,6 +2045,13 @@ class QuicStream {
     return PullWriteFrames(std::numeric_limits<uint64_t>::max());
   }
 
+  /**
+   * @brief Writes string data to the send buffer and immediately returns
+   * allowed frames.
+   * @param data The string to write.
+   * @param fin True if this is the final data for the stream.
+   * @return A list of generated StreamFrames.
+   */
   std::vector<StreamFrame> Write(const std::string &data, bool fin = false) {
     std::vector<uint8_t> bytes(data.begin(), data.end());
     return Write(bytes, fin);
@@ -2090,31 +2137,55 @@ class QuicStream {
     error_code_ = error_code;
   }
 
+  /**
+   * @brief Gets the total number of bytes sent on this stream.
+   * @return The send byte offset.
+   */
   uint64_t GetSendOffset() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return send_offset_;
   }
 
+  /**
+   * @brief Gets the total number of contiguous bytes received and read/flushed.
+   * @return The receive byte offset.
+   */
   uint64_t GetRecvOffset() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return recv_offset_;
   }
 
+  /**
+   * @brief Gets the configured receive flow-control window size.
+   * @return The receive window size in bytes.
+   */
   uint64_t GetRecvWindow() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return recv_window_;
   }
 
+  /**
+   * @brief Gets the maximum receive byte offset currently allowed.
+   * @return The maximum allowed receive offset.
+   */
   uint64_t GetMaxRecvOffset() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return max_recv_offset_;
   }
 
+  /**
+   * @brief Checks if the send buffer is empty.
+   * @return True if no data is pending to be serialized.
+   */
   bool IsSendBufferEmpty() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return send_buffer_.empty();
   }
 
+  /**
+   * @brief Gets the number of bytes currently buffered for sending.
+   * @return The send buffer size in bytes.
+   */
   size_t GetSendBufferPendingSize() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return send_buffer_.size();
@@ -2645,6 +2716,18 @@ struct QuicCryptoContext {
 
 class QuicConnection {
  public:
+  /**
+   * @brief Constructs a new QuicConnection.
+   * @param local_id The local connection ID.
+   * @param remote_id The remote connection ID.
+   * @param peer The peer's UDP network address.
+   * @param is_server True if this connection acts as the server.
+   * @param custom_ctx Optional custom SSL_CTX to use for TLS handshaking.
+   * @param original_dest_id Original destination connection ID from initial
+   * packet.
+   * @param alpn_protos List of ALPN protocol strings (default: {"h3"}).
+   * @param profile The QUIC profile options for settings.
+   */
   QuicConnection(const ConnectionId &local_id, const ConnectionId &remote_id,
                  const cppudpnet::PeerAddress &peer, bool is_server,
                  SSL_CTX *custom_ctx = nullptr,
@@ -2693,6 +2776,10 @@ class QuicConnection {
         profile.cc_algorithm, profile.max_datagram_size, profile.max_cwnd);
   }
 
+  /**
+   * @brief Handles a keylog line from TLS backend.
+   * @param line Keylog line content.
+   */
   void HandleKeylogLine(const std::string &line) {
     std::vector<std::string> parts;
     std::string current;
@@ -2792,28 +2879,72 @@ class QuicConnection {
       }
     }
   }
+  /**
+   * @brief Appends outgoing handshake data.
+   * @param level SSL encryption level.
+   * @param data Data pointer.
+   * @param len Data length.
+   */
   void AppendPendingHandshakeData(int level, const uint8_t *data, size_t len) {
     auto &buf = pending_handshake_data_[level];
     buf.insert(buf.end(), data, data + len);
   }
 
+  /**
+   * @brief Gets local connection ID.
+   * @return ConnectionId.
+   */
   ConnectionId GetLocalConnectionId() const { return local_connection_id_; }
+
+  /**
+   * @brief Checks if acting as server.
+   * @return True if server.
+   */
   bool IsServer() const { return is_server_; }
+
+  /**
+   * @brief Gets original destination connection ID.
+   * @return Original ConnectionId.
+   */
   const ConnectionId &GetOriginalDestinationConnectionId() const {
     return original_destination_connection_id_;
   }
+
+  /**
+   * @brief Gets remote connection ID.
+   * @return Remote ConnectionId.
+   */
   ConnectionId GetRemoteConnectionId() const { return remote_connection_id_; }
+
+  /**
+   * @brief Sets remote connection ID.
+   * @param id Connection ID.
+   */
   void SetRemoteConnectionId(const ConnectionId &id) {
     std::lock_guard<std::mutex> lock(mtx_);
     remote_connection_id_ = id;
   }
+
+  /**
+   * @brief Gets peer address.
+   * @return PeerAddress.
+   */
   cppudpnet::PeerAddress GetPeer() const { return peer_; }
 
+  /**
+   * @brief Sets peer address.
+   * @param peer PeerAddress.
+   */
   void SetPeer(const cppudpnet::PeerAddress &peer) {
     std::lock_guard<std::mutex> lock(mtx_);
     peer_ = peer;
   }
 
+  /**
+   * @brief Initiates path validation by generating and queuing a PATH_CHALLENGE
+   * frame.
+   * @param new_peer The candidate address.
+   */
   void InitiatePathValidation(const cppudpnet::PeerAddress &new_peer) {
     std::lock_guard<std::mutex> lock(mtx_);
     path_validated_ = false;
@@ -2831,52 +2962,91 @@ class QuicConnection {
     pending_packets_.push_back(std::move(frames));
   }
 
+  /**
+   * @brief Checks if path is validated.
+   * @return True if validated.
+   */
   bool IsPathValidated() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return path_validated_;
   }
 
+  /**
+   * @brief Sets path validation status.
+   * @param val Validation status.
+   */
   void SetPathValidated(bool val) {
     std::lock_guard<std::mutex> lock(mtx_);
     path_validated_ = val;
   }
 
+  /**
+   * @brief Gets candidate peer address.
+   * @return Candidate PeerAddress.
+   */
   cppudpnet::PeerAddress GetCandidatePeer() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return candidate_peer_;
   }
 
+  /**
+   * @brief Sets candidate peer address.
+   * @param peer Candidate PeerAddress.
+   */
   void SetCandidatePeer(const cppudpnet::PeerAddress &peer) {
     std::lock_guard<std::mutex> lock(mtx_);
     candidate_peer_ = peer;
   }
 
+  /**
+   * @brief Gets pending challenge token.
+   * @param out Buffer to write token to.
+   */
   void GetPendingChallenge(uint8_t out[8]) const {
     std::lock_guard<std::mutex> lock(mtx_);
     std::memcpy(out, pending_challenge_, 8);
   }
 
+  /**
+   * @brief Sets pending challenge token.
+   * @param in Challenge token.
+   */
   void SetPendingChallenge(const uint8_t in[8]) {
     std::lock_guard<std::mutex> lock(mtx_);
     std::memcpy(pending_challenge_, in, 8);
     challenge_pending_ = true;
   }
 
+  /**
+   * @brief Checks if a path challenge is pending.
+   * @return True if pending.
+   */
   bool IsChallengePending() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return challenge_pending_;
   }
 
+  /**
+   * @brief Clears pending challenge status.
+   */
   void ClearPendingChallenge() {
     std::lock_guard<std::mutex> lock(mtx_);
     challenge_pending_ = false;
   }
 
+  /**
+   * @brief Gets connection state.
+   * @return ConnectionState.
+   */
   ConnectionState GetState() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return state_;
   }
 
+  /**
+   * @brief Sets connection state.
+   * @param state ConnectionState.
+   */
   void SetState(ConnectionState state) {
     std::lock_guard<std::mutex> lock(mtx_);
     state_ = state;
@@ -2908,6 +3078,10 @@ class QuicConnection {
     return nullptr;
   }
 
+  /**
+   * @brief Gets cryptographic context.
+   * @return QuicCryptoContext shared pointer.
+   */
   std::shared_ptr<QuicCryptoContext> GetCryptoContext() const {
     return crypto_ctx_;
   }
@@ -2965,6 +3139,12 @@ class QuicConnection {
     return pkt;
   }
 
+  /**
+   * @brief Creates a packet thread-safely.
+   * @param frames Frames to include.
+   * @param packet_type Encryption level packet type.
+   * @return Created QuicPacket.
+   */
   QuicPacket CreatePacket(std::vector<QuicFrame> frames,
                           uint8_t packet_type = 0) {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -2985,6 +3165,11 @@ class QuicConnection {
     return CreatePacket(std::move(frames), 1);  // 1 = Initial (Long Header)
   }
 
+  /**
+   * @brief Serializes packet to raw bytes and applies encryption.
+   * @param pkt Packet to serialize.
+   * @return Raw bytes.
+   */
   std::vector<uint8_t> SerializePacket(const QuicPacket &pkt) {
     std::lock_guard<std::mutex> lock(mtx_);
     const std::vector<uint8_t> *write_key = nullptr;
@@ -3033,6 +3218,14 @@ class QuicConnection {
     return bytes;
   }
 
+  /**
+   * @brief Deserializes a packet and decrypts payload.
+   * @param data Raw byte array.
+   * @param out Output QuicPacket.
+   * @param was_buffered Set to true if the packet was buffered due to key
+   * unavailability.
+   * @return True if decryption succeeded.
+   */
   bool DeserializePacket(const std::vector<uint8_t> &data, QuicPacket &out,
                          bool &was_buffered) {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -3099,6 +3292,12 @@ class QuicConnection {
     return res;
   }
 
+  /**
+   * @brief Deserializes a packet.
+   * @param data Raw byte array.
+   * @param out Output QuicPacket.
+   * @return True if decryption succeeded.
+   */
   bool DeserializePacket(const std::vector<uint8_t> &data, QuicPacket &out) {
     bool was_buffered = false;
     return DeserializePacket(data, out, was_buffered);
@@ -3284,6 +3483,11 @@ class QuicConnection {
     }
   }
 
+  /**
+   * @brief Gets the number of pending unacknowledged packets of a given type.
+   * @param packet_type Packet number space.
+   * @return Size of the pending ACK list.
+   */
   size_t GetPendingAckCount(uint8_t packet_type) const {
     std::lock_guard<std::mutex> lock(mtx_);
     if (packet_type > 3) return 0;
@@ -3431,6 +3635,10 @@ class QuicConnection {
     return std::chrono::steady_clock::now() - last_activity_ > timeout;
   }
 
+  /**
+   * @brief Gets congestion window limit.
+   * @return Congestion window size in bytes.
+   */
   size_t GetCongestionWindow() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return congestion_controller_
@@ -3438,6 +3646,10 @@ class QuicConnection {
                : 0;
   }
 
+  /**
+   * @brief Gets total bytes in flight.
+   * @return Bytes in flight.
+   */
   size_t GetBytesInFlight() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return congestion_controller_ ? congestion_controller_->GetBytesInFlight()
@@ -3470,12 +3682,20 @@ class QuicConnection {
     return stats;
   }
 
+  /**
+   * @brief Increments total sent bytes and packets count.
+   * @param bytes Bytes count to add.
+   */
   void AddBytesSent(uint64_t bytes) {
     std::lock_guard<std::mutex> lock(mtx_);
     bytes_sent_ += bytes;
     packets_sent_++;
   }
 
+  /**
+   * @brief Increments total received bytes and packets count.
+   * @param bytes Bytes count to add.
+   */
   void AddBytesReceived(uint64_t bytes) {
     std::lock_guard<std::mutex> lock(mtx_);
     bytes_received_ += bytes;
@@ -3527,6 +3747,10 @@ class QuicConnection {
     congestion_controller_ = CreateCongestionController(algorithm);
   }
 
+  /**
+   * @brief Applies configuration settings from a QuicProfile.
+   * @param profile The QuicProfile to apply.
+   */
   void ApplyProfile(const QuicProfile &profile) {
     std::lock_guard<std::mutex> lock(mtx_);
     profile_ = profile;
@@ -3535,6 +3759,10 @@ class QuicConnection {
     max_send_data_ = profile.initial_max_data;
   }
 
+  /**
+   * @brief Gets current profile configuration.
+   * @return QuicProfile.
+   */
   const QuicProfile &GetProfile() const { return profile_; }
 
   /**
@@ -3573,6 +3801,12 @@ class QuicConnection {
     return frames;
   }
 
+  /**
+   * @brief Pops next packet if CC allows sending.
+   * @param next_packet_size Size of packet.
+   * @param out_frames Reference to vector where frames will be popped to.
+   * @return True if popped successfully.
+   */
   bool PopPendingPacketIfSendable(size_t next_packet_size,
                                   std::vector<QuicFrame> &out_frames) {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -3598,46 +3832,81 @@ class QuicConnection {
     return congestion_controller_->CanSend(next_packet_size);
   }
 
+  /**
+   * @brief Gets maximum data offset allowed to be sent.
+   * @return Max send data offset.
+   */
   uint64_t GetMaxSendData() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return max_send_data_;
   }
 
+  /**
+   * @brief Sets maximum data offset allowed to be sent.
+   * @param val Max send data limit.
+   */
   void SetMaxSendData(uint64_t val) {
     std::lock_guard<std::mutex> lock(mtx_);
     max_send_data_ = std::max(max_send_data_, val);
   }
 
+  /**
+   * @brief Updates total bytes read/flushed across all streams.
+   * @param bytes Bytes count.
+   */
   void AddBytesRead(size_t bytes) {
     std::lock_guard<std::mutex> lock(mtx_);
     total_stream_bytes_read_ += bytes;
   }
 
+  /**
+   * @brief Gets maximum receive limit.
+   * @return Max recv data offset limit.
+   */
   uint64_t GetMaxRecvData() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return profile_.initial_max_data + total_stream_bytes_read_;
   }
 
+  /**
+   * @brief Configures auto flow control.
+   * @param enable Auto flow control enabled state.
+   */
   void SetAutoFlowControl(bool enable) {
     std::lock_guard<std::mutex> lock(mtx_);
     auto_flow_control_ = enable;
   }
 
+  /**
+   * @brief Checks if auto flow control is enabled.
+   * @return True if enabled.
+   */
   bool IsAutoFlowControlEnabled() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return auto_flow_control_;
   }
 
+  /**
+   * @brief Gets total stream bytes sent.
+   * @return Sent bytes.
+   */
   uint64_t GetTotalStreamBytesSent() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return total_stream_bytes_sent_;
   }
 
+  /**
+   * @brief Increments total stream bytes sent.
+   * @param bytes Bytes sent.
+   */
   void AddTotalStreamBytesSent(uint64_t bytes) {
     std::lock_guard<std::mutex> lock(mtx_);
     total_stream_bytes_sent_ += bytes;
   }
 
+  /**
+   * @brief Pulls stream frames and queues them as packets.
+   */
   void GenerateStreamPackets() {
     std::lock_guard<std::mutex> lock(mtx_);
     for (auto &[stream_id, stream] : streams_) {
@@ -4035,6 +4304,10 @@ class QuicServer {
     }
   }
 
+  /**
+   * @brief Sets the ALPN protocols list.
+   * @param protos List of ALPN protocol strings.
+   */
   void SetAlpnProtos(const std::vector<std::string> &protos) {
     alpn_protos_ = protos;
     alpn_wire_ = internal::SerializeAlpnProtos(protos);
@@ -4205,6 +4478,10 @@ class QuicServer {
    */
   cpppubsub::PubSub &GetEventBroker() { return event_broker_; }
 
+  /**
+   * @brief Returns a list of all active connections.
+   * @return Vector of shared pointers to QuicConnection.
+   */
   std::vector<std::shared_ptr<QuicConnection>> GetConnections() const {
     std::lock_guard<std::mutex> lock(connections_mtx_);
     std::vector<std::shared_ptr<QuicConnection>> res;
@@ -4268,6 +4545,13 @@ class QuicServer {
     }
   }
 
+  /**
+   * @brief Sends byte data on a stream.
+   * @param conn Connection pointer.
+   * @param stream_id ID of the stream.
+   * @param data Payload to send.
+   * @param fin True if this is the final data for the stream.
+   */
   void SendOnStream(std::shared_ptr<QuicConnection> conn, uint64_t stream_id,
                     const std::vector<uint8_t> &data, bool fin = false) {
     auto stream = conn->GetOrCreateStream(stream_id);
@@ -4309,6 +4593,10 @@ class QuicServer {
     cc_algorithm_ = algorithm;
   }
 
+  /**
+   * @brief Configures automatic flow control updates for new connections.
+   * @param enable True to enable auto flow control.
+   */
   void SetAutoFlowControl(bool enable) { auto_flow_control_ = enable; }
 
   /**
@@ -4815,11 +5103,20 @@ class QuicServer {
   QuicProfile profile_;
 
  public:
+  /**
+   * @brief Configures the server's QUIC profile options.
+   * @param profile The QuicProfile settings to apply.
+   */
   void SetQuicProfile(const QuicProfile &profile) {
     profile_ = profile;
     cc_algorithm_ = profile.cc_algorithm;
     listener_.ApplyProfile(profile.udp_profile);
   }
+
+  /**
+   * @brief Gets the server's current QUIC profile configuration.
+   * @return QuicProfile.
+   */
   const QuicProfile &GetQuicProfile() const { return profile_; }
 };
 
@@ -4834,6 +5131,9 @@ class QuicServer {
  */
 class QuicClient {
  public:
+  /**
+   * @brief Constructs a new QuicClient.
+   */
   QuicClient() {
     ssl_ctx_ = SSL_CTX_new(TLS_client_method());
     SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_3_VERSION);
@@ -4844,6 +5144,10 @@ class QuicClient {
     SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
   }
 
+  /**
+   * @brief Configures ALPN protocol list for incoming connection negotiation.
+   * @param protos List of ALPN protocol strings.
+   */
   void SetAlpnProtos(const std::vector<std::string> &protos) {
     alpn_protos_ = protos;
   }
@@ -4863,6 +5167,12 @@ class QuicClient {
     }
   }
 
+  /**
+   * @brief Allows developer to configure custom certificate and private key for
+   * client-auth.
+   * @param cert_path Path to PEM certificate chain file.
+   * @param key_path Path to PEM private key file.
+   */
   void SetCertificate(const std::string &cert_path,
                       const std::string &key_path) {
     if (SSL_CTX_use_certificate_chain_file(ssl_ctx_, cert_path.c_str()) <= 0) {
@@ -5099,9 +5409,6 @@ class QuicClient {
   }
 
   /**
-   * @brief Sends data on a stream.
-   */
-  /**
    * @brief Sets the congestion control algorithm to use for the connection.
    */
   void SetCongestionControlAlgorithm(CongestionControlAlgorithm algorithm) {
@@ -5111,6 +5418,10 @@ class QuicClient {
     }
   }
 
+  /**
+   * @brief Configures automatic flow-control updates.
+   * @param enable True to automatically send MAX_DATA/MAX_STREAM_DATA updates.
+   */
   void SetAutoFlowControl(bool enable) {
     auto_flow_control_ = enable;
     if (connection_) {
@@ -5118,6 +5429,9 @@ class QuicClient {
     }
   }
 
+  /**
+   * @brief Sends all packets currently queued in the connection.
+   */
   void SendPendingPackets() {
     if (!connection_) return;
     size_t burst_count = 0;
@@ -5143,6 +5457,12 @@ class QuicClient {
     }
   }
 
+  /**
+   * @brief Sends data on a stream.
+   * @param stream_id ID of the stream to send data on.
+   * @param data Byte payload to send.
+   * @param fin True if this is the final data for the stream.
+   */
   void SendOnStream(uint64_t stream_id, const std::vector<uint8_t> &data,
                     bool fin = false) {
     if (!connection_ ||
@@ -5574,11 +5894,20 @@ class QuicClient {
   QuicProfile profile_;
 
  public:
+  /**
+   * @brief Configures the client's QUIC profile options.
+   * @param profile The QuicProfile settings to apply.
+   */
   void SetQuicProfile(const QuicProfile &profile) {
     profile_ = profile;
     cc_algorithm_ = profile.cc_algorithm;
     sender_.ApplyProfile(profile.udp_profile);
   }
+
+  /**
+   * @brief Gets the client's current QUIC profile configuration.
+   * @return QuicProfile.
+   */
   const QuicProfile &GetQuicProfile() const { return profile_; }
 };
 
@@ -5595,6 +5924,11 @@ class QuicClient {
 template <typename T>
 class ThroughputTracker {
  public:
+  /**
+   * @brief Constructs a new ThroughputTracker.
+   * @param target The target object to poll stats from.
+   * @param poll_interval The interval at which stats are polled.
+   */
   explicit ThroughputTracker(
       T &target,
       std::chrono::milliseconds poll_interval = std::chrono::milliseconds(100))
@@ -5612,11 +5946,19 @@ class ThroughputTracker {
   ThroughputTracker(const ThroughputTracker &) = delete;
   ThroughputTracker &operator=(const ThroughputTracker &) = delete;
 
+  /**
+   * @brief Gets the send throughput calculated over the sliding window.
+   * @return Send throughput in bytes per second.
+   */
   double GetSendThroughputBytesPerSec() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return send_throughput_;
   }
 
+  /**
+   * @brief Gets the receive throughput calculated over the sliding window.
+   * @return Receive throughput in bytes per second.
+   */
   double GetRecvThroughputBytesPerSec() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return recv_throughput_;

@@ -7,8 +7,27 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <queue>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define close closesocket
+using socket_t = SOCKET;
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <fcntl.h>
+using socket_t = int;
+#endif
 
 #include "cppquic.hpp"
+
+#ifndef INVALID_SOCKET
+#define INVALID_SOCKET (-1)
+#endif
 
 // Helper to wait for a condition with timeout
 template <typename Pred>
@@ -2190,5 +2209,494 @@ TEST(QuicProfileTest, IntegrationWithProfiles) {
 
   client.Disconnect();
   client.Stop();
+  server.Stop();
+}
+
+// ============================================================================
+// Out-of-Order Packet Delivery Tests using a UDP Proxy
+// ============================================================================
+
+namespace {
+
+std::vector<uint8_t> GeneratePatternedData(size_t size, uint8_t seed) {
+  std::vector<uint8_t> data(size);
+  for (size_t i = 0; i < size; ++i) {
+    data[i] = static_cast<uint8_t>((i + seed) % 256);
+  }
+  return data;
+}
+
+class ReorderingProxy {
+ public:
+  explicit ReorderingProxy(uint16_t target_server_port)
+      : target_port_(target_server_port), stop_(false), reorder_(false) {}
+
+  ~ReorderingProxy() { Stop(); }
+
+  bool Start() {
+#ifdef _WIN32
+    WSADATA wsa_data;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
+      return false;
+    }
+#endif
+
+    // Create client-facing socket
+    client_fd_ = socket(AF_INET, SOCK_DGRAM, 0);
+    if (client_fd_ == INVALID_SOCKET) {
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return false;
+    }
+
+    int opt = 1;
+    setsockopt(client_fd_, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt,
+               sizeof(opt));
+
+    struct sockaddr_in client_addr {};
+    client_addr.sin_family = AF_INET;
+    client_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    client_addr.sin_port = 0;  // Let OS choose
+
+    if (bind(client_fd_, (struct sockaddr*)&client_addr, sizeof(client_addr)) <
+        0) {
+      close(client_fd_);
+      client_fd_ = INVALID_SOCKET;
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return false;
+    }
+
+    socklen_t len = sizeof(client_addr);
+    if (getsockname(client_fd_, (struct sockaddr*)&client_addr, &len) < 0) {
+      close(client_fd_);
+      client_fd_ = INVALID_SOCKET;
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return false;
+    }
+    proxy_port_ = ntohs(client_addr.sin_port);
+
+    // Create server-facing socket
+    server_fd_ = socket(AF_INET, SOCK_DGRAM, 0);
+    if (server_fd_ == INVALID_SOCKET) {
+      close(client_fd_);
+      client_fd_ = INVALID_SOCKET;
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return false;
+    }
+    setsockopt(server_fd_, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt,
+               sizeof(opt));
+
+    struct sockaddr_in server_addr {};
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    server_addr.sin_port = 0;  // Let OS choose
+
+    if (bind(server_fd_, (struct sockaddr*)&server_addr, sizeof(server_addr)) <
+        0) {
+      close(client_fd_);
+      close(server_fd_);
+      client_fd_ = INVALID_SOCKET;
+      server_fd_ = INVALID_SOCKET;
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return false;
+    }
+
+    // Set sockets to non-blocking
+#ifdef _WIN32
+    u_long mode = 1;
+    if (ioctlsocket(client_fd_, FIONBIO, &mode) != 0 ||
+        ioctlsocket(server_fd_, FIONBIO, &mode) != 0) {
+      close(client_fd_);
+      close(server_fd_);
+      client_fd_ = INVALID_SOCKET;
+      server_fd_ = INVALID_SOCKET;
+      WSACleanup();
+      return false;
+    }
+#else
+    fcntl(client_fd_, F_SETFL, O_NONBLOCK);
+    fcntl(server_fd_, F_SETFL, O_NONBLOCK);
+#endif
+
+    // Start worker thread
+    thread_ = std::thread(&ReorderingProxy::Run, this);
+    return true;
+  }
+
+  void Stop() {
+    stop_ = true;
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    if (client_fd_ != INVALID_SOCKET) {
+      close(client_fd_);
+      client_fd_ = INVALID_SOCKET;
+    }
+    if (server_fd_ != INVALID_SOCKET) {
+      close(server_fd_);
+      server_fd_ = INVALID_SOCKET;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+  }
+
+  uint16_t GetPort() const { return proxy_port_; }
+
+  void EnableReordering(bool enable) { reorder_.store(enable); }
+
+ private:
+  struct QueuedPacket {
+    std::vector<uint8_t> data;
+    struct sockaddr_in dest_addr;
+    socket_t fd;
+    std::chrono::steady_clock::time_point enqueue_time;
+  };
+
+  void Run() {
+    struct sockaddr_in client_addr_saved {};
+    bool has_client_addr = false;
+
+    std::vector<QueuedPacket> to_client_queue;
+    std::vector<QueuedPacket> to_server_queue;
+
+    uint8_t buffer[65536];
+
+    while (!stop_) {
+      bool activity = false;
+
+      // 1. Read from client-facing socket (packets from client to server)
+      struct sockaddr_in from_client {};
+      socklen_t from_client_len = sizeof(from_client);
+      ssize_t n = recvfrom(client_fd_, (char*)buffer, sizeof(buffer), 0,
+                           (struct sockaddr*)&from_client, &from_client_len);
+      if (n > 0) {
+        activity = true;
+        client_addr_saved = from_client;
+        has_client_addr = true;
+
+        struct sockaddr_in target_server {};
+        target_server.sin_family = AF_INET;
+        target_server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        target_server.sin_port = htons(target_port_);
+
+        QueuedPacket qp;
+        qp.data.assign(buffer, buffer + n);
+        qp.dest_addr = target_server;
+        qp.fd = server_fd_;
+        qp.enqueue_time = std::chrono::steady_clock::now();
+
+        to_server_queue.push_back(std::move(qp));
+      }
+
+      // 2. Read from server-facing socket (packets from server to client)
+      struct sockaddr_in from_server {};
+      socklen_t from_server_len = sizeof(from_server);
+      n = recvfrom(server_fd_, (char*)buffer, sizeof(buffer), 0,
+                   (struct sockaddr*)&from_server, &from_server_len);
+      if (n > 0) {
+        activity = true;
+        if (has_client_addr) {
+          QueuedPacket qp;
+          qp.data.assign(buffer, buffer + n);
+          qp.dest_addr = client_addr_saved;
+          qp.fd = client_fd_;
+          qp.enqueue_time = std::chrono::steady_clock::now();
+
+          to_client_queue.push_back(std::move(qp));
+        }
+      }
+
+      // 3. Process queues with reordering (swap packets or hold them)
+      ProcessQueue(to_server_queue);
+      ProcessQueue(to_client_queue);
+
+      if (!activity) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+
+    // Flush remaining
+    FlushQueue(to_server_queue);
+    FlushQueue(to_client_queue);
+  }
+
+  void ProcessQueue(std::vector<QueuedPacket>& queue) {
+    if (!reorder_.load()) {
+      // Pass-through: flush immediately
+      for (const auto& p : queue) {
+        SendPacket(p);
+      }
+      queue.clear();
+      return;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    // If we have at least 2 packets, swap adjacent pairs to deliver
+    // out-of-order
+    while (queue.size() >= 2) {
+      auto p1 = std::move(queue[0]);
+      auto p2 = std::move(queue[1]);
+      queue.erase(queue.begin(), queue.begin() + 2);
+
+      SendPacket(p2);
+      SendPacket(p1);
+    }
+
+    // If we have 1 packet and it has been waiting for more than 2ms, flush it.
+    if (queue.size() == 1) {
+      if (now - queue[0].enqueue_time > std::chrono::milliseconds(2)) {
+        auto p = std::move(queue[0]);
+        queue.clear();
+        SendPacket(p);
+      }
+    }
+  }
+
+  void FlushQueue(std::vector<QueuedPacket>& queue) {
+    for (const auto& p : queue) {
+      SendPacket(p);
+    }
+    queue.clear();
+  }
+
+  void SendPacket(const QueuedPacket& p) {
+    sendto(p.fd, (const char*)p.data.data(), p.data.size(), 0,
+           (struct sockaddr*)&p.dest_addr, sizeof(p.dest_addr));
+  }
+
+  uint16_t target_port_;
+  uint16_t proxy_port_ = 0;
+  socket_t client_fd_ = INVALID_SOCKET;
+  socket_t server_fd_ = INVALID_SOCKET;
+  std::atomic<bool> stop_;
+  std::atomic<bool> reorder_;
+  std::thread thread_;
+};
+
+}  // namespace
+
+TEST(IntegrationTest, SingleStreamOutOfOrderPackets) {
+  cppquic::QuicServer server(0);
+  server.SetCongestionControlAlgorithm(
+      cppquic::CongestionControlAlgorithm::NewReno);
+
+  std::atomic<uint64_t> server_bytes{0};
+  std::vector<uint8_t> server_received_data;
+  std::mutex server_data_mutex;
+
+  server.SetStreamDataHandler([&](std::shared_ptr<cppquic::QuicConnection> conn,
+                                  uint64_t stream_id,
+                                  const std::vector<uint8_t>& data, bool fin) {
+    {
+      std::lock_guard<std::mutex> lock(server_data_mutex);
+      server_received_data.insert(server_received_data.end(), data.begin(),
+                                  data.end());
+    }
+    server_bytes.fetch_add(data.size());
+    server.SendOnStream(conn, stream_id, data, fin);
+  });
+
+  server.Start();
+  uint16_t server_port = server.GetLocalPort();
+
+  ReorderingProxy proxy(server_port);
+  ASSERT_TRUE(proxy.Start());
+  uint16_t proxy_port = proxy.GetPort();
+
+  cppquic::QuicClient client;
+  client.SetCongestionControlAlgorithm(
+      cppquic::CongestionControlAlgorithm::NewReno);
+
+  std::atomic<uint64_t> client_bytes{0};
+  std::vector<uint8_t> client_received_data;
+  std::mutex client_data_mutex;
+
+  client.SetStreamDataHandler(
+      [&](uint64_t, const std::vector<uint8_t>& data, bool) {
+        {
+          std::lock_guard<std::mutex> lock(client_data_mutex);
+          client_received_data.insert(client_received_data.end(), data.begin(),
+                                      data.end());
+        }
+        client_bytes.fetch_add(data.size());
+      });
+
+  client.Start();
+
+  // Connect through the proxy
+  ASSERT_TRUE(client.Connect("127.0.0.1", proxy_port));
+
+  // Enable packet reordering on the proxy
+  proxy.EnableReordering(true);
+
+  uint64_t stream_id = client.OpenStream(true);
+
+  // 30 KB total data
+  const size_t PACKET_SIZE = 1000;
+  const size_t NUM_PACKETS = 30;
+  const size_t TOTAL_BYTES = PACKET_SIZE * NUM_PACKETS;
+  std::vector<uint8_t> sent_payload = GeneratePatternedData(TOTAL_BYTES, 42);
+
+  auto transfer_start = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < NUM_PACKETS; ++i) {
+    bool fin = (i == NUM_PACKETS - 1);
+    std::vector<uint8_t> chunk(sent_payload.begin() + i * PACKET_SIZE,
+                               sent_payload.begin() + (i + 1) * PACKET_SIZE);
+    client.SendOnStream(stream_id, chunk, fin);
+    cppquic::PreciseSleepUntil(transfer_start +
+                               (i + 1) * std::chrono::milliseconds(1));
+  }
+
+  // Wait for delivery & echo
+  bool server_ok = WaitFor([&]() { return server_bytes.load() >= TOTAL_BYTES; },
+                           std::chrono::seconds(15));
+  EXPECT_TRUE(server_ok);
+  EXPECT_EQ(server_bytes.load(), TOTAL_BYTES);
+
+  bool client_ok = WaitFor([&]() { return client_bytes.load() >= TOTAL_BYTES; },
+                           std::chrono::seconds(15));
+  EXPECT_TRUE(client_ok);
+  EXPECT_EQ(client_bytes.load(), TOTAL_BYTES);
+
+  // Check integrity
+  {
+    std::lock_guard<std::mutex> lock(server_data_mutex);
+    EXPECT_EQ(server_received_data, sent_payload);
+  }
+  {
+    std::lock_guard<std::mutex> lock(client_data_mutex);
+    EXPECT_EQ(client_received_data, sent_payload);
+  }
+
+  client.Disconnect();
+  client.Stop();
+  proxy.Stop();
+  server.Stop();
+}
+
+TEST(IntegrationTest, MultiStreamOutOfOrderPackets) {
+  cppquic::QuicServer server(0);
+  server.SetCongestionControlAlgorithm(
+      cppquic::CongestionControlAlgorithm::NewReno);
+
+  std::atomic<uint64_t> server_bytes{0};
+  std::mutex server_data_mutex;
+  std::map<uint64_t, std::vector<uint8_t>> server_received_streams;
+
+  server.SetStreamDataHandler([&](std::shared_ptr<cppquic::QuicConnection> conn,
+                                  uint64_t stream_id,
+                                  const std::vector<uint8_t>& data, bool fin) {
+    {
+      std::lock_guard<std::mutex> lock(server_data_mutex);
+      auto& stream_buf = server_received_streams[stream_id];
+      stream_buf.insert(stream_buf.end(), data.begin(), data.end());
+    }
+    server_bytes.fetch_add(data.size());
+    server.SendOnStream(conn, stream_id, data, fin);
+  });
+
+  server.Start();
+  uint16_t server_port = server.GetLocalPort();
+
+  ReorderingProxy proxy(server_port);
+  ASSERT_TRUE(proxy.Start());
+  uint16_t proxy_port = proxy.GetPort();
+
+  cppquic::QuicClient client;
+  client.SetCongestionControlAlgorithm(
+      cppquic::CongestionControlAlgorithm::NewReno);
+
+  std::atomic<uint64_t> client_bytes{0};
+  std::mutex client_data_mutex;
+  std::map<uint64_t, std::vector<uint8_t>> client_received_streams;
+
+  client.SetStreamDataHandler(
+      [&](uint64_t stream_id, const std::vector<uint8_t>& data, bool) {
+        std::lock_guard<std::mutex> lock(client_data_mutex);
+        auto& stream_buf = client_received_streams[stream_id];
+        stream_buf.insert(stream_buf.end(), data.begin(), data.end());
+        client_bytes.fetch_add(data.size());
+      });
+
+  client.Start();
+
+  // Connect through the proxy
+  ASSERT_TRUE(client.Connect("127.0.0.1", proxy_port));
+
+  // Enable packet reordering on the proxy
+  proxy.EnableReordering(true);
+
+  // 5 streams, 6 KB each
+  const size_t NUM_STREAMS = 5;
+  const size_t STREAM_DATA_SIZE = 6000;
+  const size_t TOTAL_BYTES = NUM_STREAMS * STREAM_DATA_SIZE;
+
+  std::vector<uint64_t> stream_ids;
+  std::map<uint64_t, std::vector<uint8_t>> sent_streams;
+
+  for (size_t s = 0; s < NUM_STREAMS; ++s) {
+    uint64_t stream_id = client.OpenStream(true);
+    stream_ids.push_back(stream_id);
+    sent_streams[stream_id] = GeneratePatternedData(
+        STREAM_DATA_SIZE, static_cast<uint8_t>(stream_id));
+  }
+
+  // Send chunks from all streams interleaved
+  const size_t CHUNK_SIZE = 1000;
+  const size_t NUM_CHUNKS = STREAM_DATA_SIZE / CHUNK_SIZE;
+
+  auto transfer_start = std::chrono::steady_clock::now();
+  size_t chunk_count = 0;
+  for (size_t chunk_idx = 0; chunk_idx < NUM_CHUNKS; ++chunk_idx) {
+    for (uint64_t stream_id : stream_ids) {
+      bool fin = (chunk_idx == NUM_CHUNKS - 1);
+      const auto& full_payload = sent_streams[stream_id];
+      std::vector<uint8_t> chunk(
+          full_payload.begin() + chunk_idx * CHUNK_SIZE,
+          full_payload.begin() + (chunk_idx + 1) * CHUNK_SIZE);
+      client.SendOnStream(stream_id, chunk, fin);
+
+      chunk_count++;
+      cppquic::PreciseSleepUntil(transfer_start +
+                                 chunk_count * std::chrono::milliseconds(1));
+    }
+  }
+
+  // Wait for delivery & echo
+  bool server_ok = WaitFor([&]() { return server_bytes.load() >= TOTAL_BYTES; },
+                           std::chrono::seconds(15));
+  EXPECT_TRUE(server_ok);
+  EXPECT_EQ(server_bytes.load(), TOTAL_BYTES);
+
+  bool client_ok = WaitFor([&]() { return client_bytes.load() >= TOTAL_BYTES; },
+                           std::chrono::seconds(15));
+  EXPECT_TRUE(client_ok);
+  EXPECT_EQ(client_bytes.load(), TOTAL_BYTES);
+
+  // Check integrity on each stream
+  for (uint64_t stream_id : stream_ids) {
+    {
+      std::lock_guard<std::mutex> lock(server_data_mutex);
+      EXPECT_EQ(server_received_streams[stream_id], sent_streams[stream_id]);
+    }
+    {
+      std::lock_guard<std::mutex> lock(client_data_mutex);
+      EXPECT_EQ(client_received_streams[stream_id], sent_streams[stream_id]);
+    }
+  }
+
+  client.Disconnect();
+  client.Stop();
+  proxy.Stop();
   server.Stop();
 }
