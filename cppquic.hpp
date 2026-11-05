@@ -1,3 +1,8 @@
+// cpp-quic - A cross-platform, header-only C++17 library that implements the QUIC transport protocol
+// https://github.com/jonoton/cpp-quic
+// Copyright (c) 2026 cpp-quic
+// Licensed under the MIT License. SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include <algorithm>
@@ -43,7 +48,7 @@
 namespace cppquic {
 
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 13;
+constexpr int VERSION_MINOR = 14;
 constexpr int VERSION_PATCH = 0;
 
 /**
