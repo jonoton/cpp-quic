@@ -3179,12 +3179,18 @@ class QuicConnection {
   uint64_t AllocateStreamId(bool bidirectional) {
     std::lock_guard<std::mutex> lock(mtx_);
     StreamType type;
+    uint64_t seq = 0;
     if (is_server_) {
       type = bidirectional ? StreamType::ServerBidi : StreamType::ServerUni;
     } else {
       type = bidirectional ? StreamType::ClientBidi : StreamType::ClientUni;
     }
-    uint64_t id = MakeStreamId(next_stream_sequence_++, type);
+    if (bidirectional) {
+      seq = next_stream_bidi_sequence_++;
+    } else {
+      seq = next_stream_uni_sequence_++;
+    }
+    uint64_t id = MakeStreamId(seq, type);
     return id;
   }
 
@@ -4144,7 +4150,8 @@ class QuicConnection {
 
   // Streams
   std::unordered_map<uint64_t, std::shared_ptr<QuicStream>> streams_;
-  uint64_t next_stream_sequence_ = 0;
+  uint64_t next_stream_bidi_sequence_ = 0;
+  uint64_t next_stream_uni_sequence_ = 0;
   uint64_t recv_window_size_ = 65536;
 
   // Packet numbers

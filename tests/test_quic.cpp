@@ -2914,3 +2914,28 @@ TEST(LimitsAndFlowControlTest, CapPending1RttPackets) {
   // Count is capped at 64
   EXPECT_LE(buffered.size(), 64u);
 }
+
+
+TEST(QuicConnectionTest, SeparateBidiAndUniStreamSequences) {
+  auto local_id = cppquic::internal::GenerateConnectionId();
+  auto remote_id = cppquic::internal::GenerateConnectionId();
+  cppudpnet::PeerAddress peer{"127.0.0.1", 4433};
+
+  cppquic::QuicConnection client_conn(local_id, remote_id, peer, false);
+  // Client bidi: 0, 4, 8
+  EXPECT_EQ(client_conn.AllocateStreamId(true), 0u);
+  // Client uni: 2, 6, 10 (starts at 0 sequence, independently of bidi)
+  EXPECT_EQ(client_conn.AllocateStreamId(false), 2u);
+  EXPECT_EQ(client_conn.AllocateStreamId(true), 4u);
+  EXPECT_EQ(client_conn.AllocateStreamId(false), 6u);
+  EXPECT_EQ(client_conn.AllocateStreamId(true), 8u);
+  EXPECT_EQ(client_conn.AllocateStreamId(false), 10u);
+
+  cppquic::QuicConnection server_conn(local_id, remote_id, peer, true);
+  // Server bidi: 1, 5, 9
+  EXPECT_EQ(server_conn.AllocateStreamId(true), 1u);
+  // Server uni: 3, 7, 11
+  EXPECT_EQ(server_conn.AllocateStreamId(false), 3u);
+  EXPECT_EQ(server_conn.AllocateStreamId(true), 5u);
+  EXPECT_EQ(server_conn.AllocateStreamId(false), 7u);
+}
