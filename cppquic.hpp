@@ -2970,7 +2970,8 @@ class QuicConnection {
                  SSL_CTX *custom_ctx = nullptr,
                  const ConnectionId &original_dest_id = ConnectionId{},
                  const std::vector<std::string> &alpn_protos = {"h3"},
-                 const QuicProfile &profile = QuicProfile{})
+                 const QuicProfile &profile = QuicProfile{},
+                 const std::string &hostname = "")
       : local_connection_id_(local_id),
         remote_connection_id_(remote_id),
         peer_(peer),
@@ -2990,6 +2991,26 @@ class QuicConnection {
       std::vector<uint8_t> alpn_wire =
           internal::SerializeAlpnProtos(alpn_protos);
       SSL_set_alpn_protos(crypto_ctx_->ssl, alpn_wire.data(), alpn_wire.size());
+
+      if (!hostname.empty()) {
+        struct in_addr addr4;
+        struct in6_addr addr6;
+        bool is_ip = (inet_pton(AF_INET, hostname.c_str(), &addr4) == 1) ||
+                     (inet_pton(AF_INET6, hostname.c_str(), &addr6) == 1);
+        if (!is_ip) {
+          SSL_set_tlsext_host_name(crypto_ctx_->ssl, hostname.c_str());
+          if (SSL_get_verify_mode(crypto_ctx_->ssl) & SSL_VERIFY_PEER) {
+            SSL_set1_host(crypto_ctx_->ssl, hostname.c_str());
+          }
+        } else {
+          if (SSL_get_verify_mode(crypto_ctx_->ssl) & SSL_VERIFY_PEER) {
+            X509_VERIFY_PARAM *param = SSL_get0_param(crypto_ctx_->ssl);
+            if (param) {
+              X509_VERIFY_PARAM_set1_ip_asc(param, hostname.c_str());
+            }
+          }
+        }
+      }
     }
     if (is_server) {
       SSL_set_accept_state(crypto_ctx_->ssl);
@@ -3658,7 +3679,9 @@ class QuicConnection {
     pending_handshake_data_.clear();
 
     int ret = SSL_do_handshake(crypto_ctx_->ssl);
-    if (ret <= 0) {
+    long vres = SSL_get_verify_result(crypto_ctx_->ssl);
+    int vmode = SSL_get_verify_mode(crypto_ctx_->ssl);
+        if (ret <= 0) {
       int err = SSL_get_error(crypto_ctx_->ssl, ret);
       if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
         char err_buf[256];
@@ -3723,6 +3746,16 @@ class QuicConnection {
     }
 
     if (ret == 1 || (crypto_ctx_ && crypto_ctx_->ssl && SSL_is_init_finished(crypto_ctx_->ssl))) {
+      if (!is_server_ && (SSL_get_verify_mode(crypto_ctx_->ssl) & SSL_VERIFY_PEER)) {
+        long vres = SSL_get_verify_result(crypto_ctx_->ssl);
+        if (vres != X509_V_OK) {
+          internal::Log(LogSeverity::Error, "ProcessCrypto",
+                        std::string("Certificate verification failed: ") +
+                            X509_verify_cert_error_string(vres));
+          state_ = ConnectionState::Closed;
+          return pkts;
+        }
+      }
       crypto_ctx_->handshake_complete = true;
       ProcessPeerTransportParametersLocked();
       if (is_server_ && !handshake_done_sent_) {
@@ -5733,6 +5766,16 @@ class QuicServer {
   const QuicProfile &GetQuicProfile() const { return profile_; }
 };
 
+/**
+ * @brief TLS configuration options for QuicClient.
+ */
+struct ClientTlsConfig {
+  bool verify_peer = true;
+  std::string ca_file;
+  std::string ca_path;
+  std::string server_name;
+};
+
 // ============================================================================
 // QUIC Client
 // ============================================================================
@@ -5745,17 +5788,30 @@ class QuicServer {
 class QuicClient {
  public:
   /**
-   * @brief Constructs a new QuicClient.
+   * @brief Constructs a new QuicClient with optional TLS configuration.
+   * @param tls_config Client TLS configuration (verify_peer = true by default).
    */
-  QuicClient() {
+  explicit QuicClient(const ClientTlsConfig &tls_config = {}) {
     ssl_ctx_ = SSL_CTX_new(TLS_client_method());
     SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_3_VERSION);
     SSL_CTX_set_quic_method(ssl_ctx_, &internal::quic_method);
     SSL_CTX_set_keylog_callback(ssl_ctx_, internal::QuicKeylogCallback);
     SSL_CTX_set_ciphersuites(ssl_ctx_, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
-    // Accept self-signed server certificates by default. Developers can supply
-    // their own verified CA store via SSL_CTX_load_verify_locations if needed.
-    SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
+    ApplyTlsConfig(tls_config);
+  }
+
+  /**
+   * @brief Configures TLS verification settings.
+   */
+  void SetTlsConfig(const ClientTlsConfig &tls_config) {
+    ApplyTlsConfig(tls_config);
+  }
+
+  /**
+   * @brief Returns current TLS verification settings.
+   */
+  const ClientTlsConfig &GetTlsConfig() const {
+    return tls_config_;
   }
 
   /**
@@ -5770,14 +5826,31 @@ class QuicClient {
    * @brief Configures whether the client accepts self-signed server
    * certificates.
    *
-   * By default, self-signed certificates are allowed (allow = true). Set to
-   * false to enforce verification of peer certificates.
+   * By default, peer certificates are verified (verify_peer = true). Set allow = true
+   * to accept self-signed certificates without verification.
    */
   void SetAllowSelfSigned(bool allow) {
+    tls_config_.verify_peer = !allow;
     if (allow) {
       SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
     } else {
       SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
+    }
+  }
+
+  void ApplyTlsConfig(const ClientTlsConfig &config) {
+    tls_config_ = config;
+    if (config.verify_peer) {
+      SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
+      if (!config.ca_file.empty() || !config.ca_path.empty()) {
+        const char *ca_file = config.ca_file.empty() ? nullptr : config.ca_file.c_str();
+        const char *ca_path = config.ca_path.empty() ? nullptr : config.ca_path.c_str();
+        SSL_CTX_load_verify_locations(ssl_ctx_, ca_file, ca_path);
+      } else {
+        SSL_CTX_set_default_verify_paths(ssl_ctx_);
+      }
+    } else {
+      SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
     }
   }
 
@@ -5970,9 +6043,10 @@ class QuicClient {
     auto remote_id = internal::GenerateConnectionId();  // Generate randomly for
                                                         // Initial keys!
 
+    std::string sni_host = !tls_config_.server_name.empty() ? tls_config_.server_name : host;
     auto new_conn = std::make_shared<QuicConnection>(
         local_id, remote_id, server_address_, false, ssl_ctx_, ConnectionId{},
-        alpn_protos_, profile_);
+        alpn_protos_, profile_, sni_host);
     new_conn->SetAutoFlowControl(auto_flow_control_);
     new_conn->SetState(ConnectionState::Handshaking);
     {
@@ -6605,6 +6679,7 @@ class QuicClient {
     SendPendingPackets();
   }
 
+  ClientTlsConfig tls_config_;
   SSL_CTX *ssl_ctx_ = nullptr;
   std::vector<std::string> alpn_protos_ = {"h3"};
   uint8_t local_cid_len_ = 8;

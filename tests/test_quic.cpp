@@ -1159,6 +1159,7 @@ TEST(IntegrationTest, ClientServerHandshake) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.Start();
 
   EXPECT_TRUE(client.Connect("127.0.0.1", port));
@@ -1189,6 +1190,7 @@ TEST(IntegrationTest, AsynchronousCallbacks) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.Start();
   ASSERT_TRUE(client.Connect("127.0.0.1", port));
 
@@ -1221,6 +1223,7 @@ TEST(IntegrationTest, EchoStream) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   std::atomic<bool> received{false};
   std::string received_text;
   std::mutex mtx;
@@ -1263,6 +1266,7 @@ TEST(IntegrationTest, MultipleStreams) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   std::atomic<int> msg_count{0};
 
   client.SetStreamDataHandler([&msg_count](uint64_t,
@@ -1300,6 +1304,7 @@ TEST(IntegrationTest, MultipleMessages) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   std::atomic<size_t> received_bytes{0};
 
   client.SetStreamDataHandler(
@@ -1344,6 +1349,7 @@ TEST(IntegrationTest, ConnectionClose) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.Start();
   ASSERT_TRUE(client.Connect("127.0.0.1", port));
 
@@ -1374,6 +1380,7 @@ TEST(ThroughputTrackerTest, MeasureThroughput) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.Start();
   ASSERT_TRUE(client.Connect("127.0.0.1", port));
 
@@ -1500,6 +1507,7 @@ TEST(IntegrationTest, MultipleCongestionControllers) {
     uint16_t port = server.GetLocalPort();
 
     cppquic::QuicClient client;
+    client.SetAllowSelfSigned(true);
     client.SetCongestionControlAlgorithm(cc_algo);
     std::atomic<int> msg_count{0};
     client.SetStreamDataHandler([&msg_count](uint64_t,
@@ -1597,6 +1605,7 @@ TEST(IntegrationTest, ConnectionFlowControlResumption) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetAutoFlowControl(false);
   std::atomic<uint64_t> server_received_bytes{0};
 
@@ -1934,6 +1943,7 @@ TEST(IntegrationTest, ThroughputTransfer) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetCongestionControlAlgorithm(
       cppquic::CongestionControlAlgorithm::NewReno);
   std::atomic<uint64_t> received_bytes{0};
@@ -1988,6 +1998,7 @@ TEST(IntegrationTest, ThroughputStats) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   std::atomic<uint64_t> received_bytes{0};
   client.SetStreamDataHandler(
       [&](uint64_t, const std::vector<uint8_t>& data, bool) {
@@ -2052,6 +2063,7 @@ TEST(IntegrationTest, PacketReliability) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetCongestionControlAlgorithm(
       cppquic::CongestionControlAlgorithm::NewReno);
 
@@ -2125,6 +2137,7 @@ TEST(IntegrationTest, BackpressureFlowControl) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetAutoFlowControl(false);
   client.Start();
   ASSERT_TRUE(client.Connect("127.0.0.1", port));
@@ -2306,6 +2319,7 @@ TEST(QuicProfileTest, IntegrationWithProfiles) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetQuicProfile(cppquic::QuicProfile::HighThroughput());
 
   std::vector<uint8_t> received_data;
@@ -2643,6 +2657,7 @@ TEST(IntegrationTest, SingleStreamOutOfOrderPackets) {
   uint16_t proxy_port = proxy.GetPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetCongestionControlAlgorithm(
       cppquic::CongestionControlAlgorithm::NewReno);
 
@@ -2742,6 +2757,7 @@ TEST(IntegrationTest, MultiStreamOutOfOrderPackets) {
   uint16_t proxy_port = proxy.GetPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetCongestionControlAlgorithm(
       cppquic::CongestionControlAlgorithm::NewReno);
 
@@ -3051,6 +3067,7 @@ TEST(ExceptionSafetyTest, ThrowingStreamDataHandlerDoesNotCrash) {
   uint16_t port = server.GetLocalPort();
 
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
   client.SetStreamDataHandler([](uint64_t, const std::vector<uint8_t> &, bool) {
     throw std::runtime_error("Simulated client callback exception");
   });
@@ -3259,4 +3276,58 @@ TEST(StandardQUICComplianceTest, ConnectionCloseTransportVsApp) {
   EXPECT_TRUE(deser2.is_app);
   EXPECT_EQ(deser2.error_code, 404);
   EXPECT_EQ(deser2.reason, "Resource not found");
+}
+
+TEST(ClientTlsConfigTest, DefaultVerifyPeerRejectsSelfSignedCert) {
+  cppquic::QuicServer server(0);
+  server.Start();
+  uint16_t port = server.GetLocalPort();
+
+  // Default client has verify_peer = true
+  cppquic::QuicClient client;
+  EXPECT_TRUE(client.GetTlsConfig().verify_peer);
+  client.Start();
+
+  // Handshake should fail verification against self-signed cert
+  EXPECT_FALSE(client.Connect("127.0.0.1", port, 1000));
+  client.Stop();
+  server.Stop();
+}
+
+TEST(ClientTlsConfigTest, ExplicitConfigDisablesVerification) {
+  cppquic::QuicServer server(0);
+  server.Start();
+  uint16_t port = server.GetLocalPort();
+
+  cppquic::ClientTlsConfig tls_cfg;
+  tls_cfg.verify_peer = false;
+  cppquic::QuicClient client(tls_cfg);
+  EXPECT_FALSE(client.GetTlsConfig().verify_peer);
+
+  client.Start();
+  EXPECT_TRUE(client.Connect("127.0.0.1", port));
+  client.Disconnect();
+  client.Stop();
+  server.Stop();
+}
+
+TEST(ClientTlsConfigTest, ConfigGettersAndSetters) {
+  cppquic::ClientTlsConfig cfg;
+  cfg.verify_peer = false;
+  cfg.ca_file = "/etc/ssl/cert.pem";
+  cfg.ca_path = "/etc/ssl/certs";
+  cfg.server_name = "example.com";
+
+  cppquic::QuicClient client(cfg);
+  EXPECT_FALSE(client.GetTlsConfig().verify_peer);
+  EXPECT_EQ(client.GetTlsConfig().ca_file, "/etc/ssl/cert.pem");
+  EXPECT_EQ(client.GetTlsConfig().ca_path, "/etc/ssl/certs");
+  EXPECT_EQ(client.GetTlsConfig().server_name, "example.com");
+
+  cppquic::ClientTlsConfig cfg2;
+  cfg2.verify_peer = true;
+  cfg2.server_name = "other.org";
+  client.SetTlsConfig(cfg2);
+  EXPECT_TRUE(client.GetTlsConfig().verify_peer);
+  EXPECT_EQ(client.GetTlsConfig().server_name, "other.org");
 }
