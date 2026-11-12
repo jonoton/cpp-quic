@@ -3112,3 +3112,41 @@ TEST(ConnectionIdTest, PeekConnectionIdConfigurableLength) {
     EXPECT_EQ(peeked.data[i], i + 1);
   }
 }
+
+
+TEST(StatelessResetTest, SecretKeyDerivationAndDifferentiation) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+
+  uint8_t default_token[16];
+  cppquic::internal::DeriveStatelessResetToken(cid, default_token);
+
+  std::vector<uint8_t> secret1(32, 0x11);
+  std::vector<uint8_t> secret2(32, 0x22);
+
+  uint8_t token1[16];
+  uint8_t token2[16];
+  cppquic::internal::DeriveStatelessResetToken(cid, secret1, token1);
+  cppquic::internal::DeriveStatelessResetToken(cid, secret2, token2);
+
+  // Private secrets yield distinct tokens from default salt and from each other
+  EXPECT_NE(std::memcmp(default_token, token1, 16), 0);
+  EXPECT_NE(std::memcmp(default_token, token2, 16), 0);
+  EXPECT_NE(std::memcmp(token1, token2, 16), 0);
+
+  // Same secret yields identical token
+  uint8_t token1_again[16];
+  cppquic::internal::DeriveStatelessResetToken(cid, secret1, token1_again);
+  EXPECT_EQ(std::memcmp(token1, token1_again, 16), 0);
+}
+
+TEST(StatelessResetTest, ServerEndpointSecretInitialization) {
+  cppquic::QuicServer server(0);
+  const auto &sec = server.GetStatelessResetSecret();
+  EXPECT_EQ(sec.size(), 32u);
+  // Ensure non-zero
+  bool non_zero = false;
+  for (auto b : sec) {
+    if (b != 0) non_zero = true;
+  }
+  EXPECT_TRUE(non_zero);
+}

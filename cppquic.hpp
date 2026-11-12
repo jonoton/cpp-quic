@@ -1580,15 +1580,37 @@ inline void DeriveZeroRTTKeys(const ConnectionId &dest_conn_id, bool is_server,
   }
 }
 
+inline std::vector<uint8_t> GenerateRandomBytes(size_t len) {
+  static std::mutex mtx;
+  static std::random_device rd;
+  static std::mt19937_64 gen(rd());
+  std::lock_guard<std::mutex> lock(mtx);
+  std::vector<uint8_t> res(len);
+  for (size_t i = 0; i < len; i += 8) {
+    uint64_t val = gen();
+    size_t chunk = std::min<size_t>(8, len - i);
+    std::memcpy(res.data() + i, &val, chunk);
+  }
+  return res;
+}
+
 inline void DeriveStatelessResetToken(const ConnectionId &cid,
+                                      const std::vector<uint8_t> &endpoint_secret,
                                       uint8_t token[16]) {
-  const std::vector<uint8_t> salt = {0x73, 0x74, 0x61, 0x74, 0x65, 0x6c, 0x65,
-                                     0x73, 0x73, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
-                                     0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
+  const std::vector<uint8_t> default_salt = {0x73, 0x74, 0x61, 0x74, 0x65, 0x6c, 0x65,
+                                             0x73, 0x73, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+                                             0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
+  const std::vector<uint8_t> &key =
+      endpoint_secret.empty() ? default_salt : endpoint_secret;
   std::vector<uint8_t> cid_bytes(cid.data, cid.data + cid.length);
-  std::vector<uint8_t> secret = HKDF_Extract(salt, cid_bytes);
+  std::vector<uint8_t> secret = HKDF_Extract(key, cid_bytes);
   std::vector<uint8_t> tok = HKDF_Expand_Label(secret, "reset token", {}, 16);
   std::memcpy(token, tok.data(), 16);
+}
+
+inline void DeriveStatelessResetToken(const ConnectionId &cid,
+                                      uint8_t token[16]) {
+  DeriveStatelessResetToken(cid, {}, token);
 }
 }  // namespace internal
 
@@ -4927,6 +4949,13 @@ class QuicServer {
   }
   uint8_t GetLocalCidLength() const { return local_cid_len_; }
 
+  const std::vector<uint8_t> &GetStatelessResetSecret() const {
+    return stateless_reset_secret_;
+  }
+  void SetStatelessResetSecret(std::vector<uint8_t> secret) {
+    stateless_reset_secret_ = std::move(secret);
+  }
+
   /**
    * @brief Returns the event broker for subscribing to connection/stream
    * events.
@@ -5143,15 +5172,31 @@ class QuicServer {
       }
 
       if (!is_initial) {
-        uint8_t token[16];
-        internal::DeriveStatelessResetToken(conn_id, token);
+        if (data.size() < 41) {
+          return;
+        }
 
-        std::vector<uint8_t> reset_pkt(40);
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_stateless_reset_time_ < std::chrono::milliseconds(20)) {
+          return;
+        }
+        last_stateless_reset_time_ = now;
+
+        uint8_t token[16];
+        internal::DeriveStatelessResetToken(conn_id, stateless_reset_secret_,
+                                            token);
+
+        size_t reset_len = std::min<size_t>(data.size() - 1, 40);
+        if (reset_len < 21) {
+          return;
+        }
+
+        std::vector<uint8_t> reset_pkt(reset_len);
         reset_pkt[0] = 0x43;
-        for (size_t i = 1; i < 24; ++i) {
+        for (size_t i = 1; i < reset_len - 16; ++i) {
           reset_pkt[i] = static_cast<uint8_t>(std::rand() & 0xFF);
         }
-        std::memcpy(reset_pkt.data() + 24, token, 16);
+        std::memcpy(reset_pkt.data() + reset_len - 16, token, 16);
 
         listener_.Send(peer, reset_pkt);
         internal::Log(
@@ -5569,6 +5614,9 @@ class QuicServer {
   std::vector<std::string> alpn_protos_ = {"h3"};
   std::vector<uint8_t> alpn_wire_;
   uint8_t local_cid_len_ = 8;
+  std::vector<uint8_t> stateless_reset_secret_ = internal::GenerateRandomBytes(32);
+  std::chrono::steady_clock::time_point last_stateless_reset_time_ =
+      std::chrono::steady_clock::time_point::min();
   cppudpnet::UdpListener listener_;
   cpppubsub::PubSub event_broker_;
 
@@ -6461,6 +6509,7 @@ class QuicClient {
   SSL_CTX *ssl_ctx_ = nullptr;
   std::vector<std::string> alpn_protos_ = {"h3"};
   uint8_t local_cid_len_ = 8;
+  std::vector<uint8_t> stateless_reset_secret_ = internal::GenerateRandomBytes(32);
   cppudpnet::UdpSender sender_;
 
   std::atomic<bool> running_{false};
