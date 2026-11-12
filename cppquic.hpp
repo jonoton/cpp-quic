@@ -2993,20 +2993,27 @@ class QuicConnection {
       SSL_set_alpn_protos(crypto_ctx_->ssl, alpn_wire.data(), alpn_wire.size());
 
       if (!hostname.empty()) {
+        std::string normalized_host = hostname;
+        if (normalized_host.size() >= 2 && normalized_host.front() == '[' &&
+            normalized_host.back() == ']') {
+          normalized_host =
+              normalized_host.substr(1, normalized_host.size() - 2);
+        }
         struct in_addr addr4;
         struct in6_addr addr6;
-        bool is_ip = (inet_pton(AF_INET, hostname.c_str(), &addr4) == 1) ||
-                     (inet_pton(AF_INET6, hostname.c_str(), &addr6) == 1);
+        bool is_ip =
+            (inet_pton(AF_INET, normalized_host.c_str(), &addr4) == 1) ||
+            (inet_pton(AF_INET6, normalized_host.c_str(), &addr6) == 1);
         if (!is_ip) {
-          SSL_set_tlsext_host_name(crypto_ctx_->ssl, hostname.c_str());
+          SSL_set_tlsext_host_name(crypto_ctx_->ssl, normalized_host.c_str());
           if (SSL_get_verify_mode(crypto_ctx_->ssl) & SSL_VERIFY_PEER) {
-            SSL_set1_host(crypto_ctx_->ssl, hostname.c_str());
+            SSL_set1_host(crypto_ctx_->ssl, normalized_host.c_str());
           }
         } else {
           if (SSL_get_verify_mode(crypto_ctx_->ssl) & SSL_VERIFY_PEER) {
             X509_VERIFY_PARAM *param = SSL_get0_param(crypto_ctx_->ssl);
             if (param) {
-              X509_VERIFY_PARAM_set1_ip_asc(param, hostname.c_str());
+              X509_VERIFY_PARAM_set1_ip_asc(param, normalized_host.c_str());
             }
           }
         }
@@ -3679,9 +3686,7 @@ class QuicConnection {
     pending_handshake_data_.clear();
 
     int ret = SSL_do_handshake(crypto_ctx_->ssl);
-    long vres = SSL_get_verify_result(crypto_ctx_->ssl);
-    int vmode = SSL_get_verify_mode(crypto_ctx_->ssl);
-        if (ret <= 0) {
+    if (ret <= 0) {
       int err = SSL_get_error(crypto_ctx_->ssl, ret);
       if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
         char err_buf[256];
