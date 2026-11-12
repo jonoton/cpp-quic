@@ -556,6 +556,37 @@ TEST(QuicPacketTest, DeserializeEmptyData) {
   EXPECT_FALSE(cppquic::QuicPacket::Deserialize(empty, pkt));
 }
 
+TEST(QuicPacketTest, DeserializeLongHeaderUnderflow) {
+  // Long header Initial packet: first byte 0xC3 (Initial, pn_len = 4)
+  // Version = 0x00000001
+  // DCID len = 0, SCID len = 0, token_len = 0
+  // packet_len = 1 (less than pn_len 4)
+  std::vector<uint8_t> malformed = {
+      0xC3,                   // Long header Initial, pn_len=4
+      0x00, 0x00, 0x00, 0x01, // Version 1
+      0x00,                   // DCID len 0
+      0x00,                   // SCID len 0
+      0x00,                   // token len 0
+      0x01,                   // packet len = 1 (< pn_len 4)
+      0x00                    // only 1 byte
+  };
+  cppquic::QuicPacket pkt;
+  EXPECT_FALSE(cppquic::QuicPacket::Deserialize(malformed, pkt));
+}
+
+TEST(QuicPacketTest, DeserializeShortHeaderTruncatedPN) {
+  // Short header: first byte 0x43 (1-RTT, pn_len = 4)
+  // Expected CID len = 8
+  // Then only 2 bytes for PN instead of 4
+  std::vector<uint8_t> malformed = {
+      0x43,
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // 8-byte CID
+      0xAA, 0xBB // only 2 bytes of PN instead of 4
+  };
+  cppquic::QuicPacket pkt;
+  EXPECT_FALSE(cppquic::QuicPacket::Deserialize(malformed, pkt, nullptr, nullptr, nullptr, 8));
+}
+
 // ============================================================================
 // QuicStream Tests
 // ============================================================================

@@ -1773,13 +1773,16 @@ struct QuicPacket {
       if (offset + packet_len > len) return false;
 
       uint8_t pn_len = (first & 0x03) + 1;
+      if (packet_len < pn_len) return false;
+      if (offset + pn_len > len) return false;
+
       uint32_t pkt_num = 0;
       for (size_t i = 0; i < pn_len; ++i) {
         pkt_num = (pkt_num << 8) | dec_buf[offset++];
       }
       out.packet_number = pkt_num;
 
-      size_t payload_len = packet_len - pn_len;
+      size_t payload_len = static_cast<size_t>(packet_len - pn_len);
       if (offset + payload_len > len) return false;
 
       std::vector<uint8_t> payload_buf(dec_buf + offset,
@@ -1825,12 +1828,15 @@ struct QuicPacket {
         return false;
 
       uint8_t pn_len = (first & 0x03) + 1;
+      if (offset + pn_len > len) return false;
+
       uint32_t pkt_num = 0;
       for (size_t i = 0; i < pn_len; ++i) {
         pkt_num = (pkt_num << 8) | dec_buf[offset++];
       }
       out.packet_number = pkt_num;
 
+      if (offset > len) return false;
       std::vector<uint8_t> payload_buf(dec_buf + offset, dec_buf + len);
       size_t AAD_offset = offset;
       offset = len;
