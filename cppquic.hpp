@@ -783,6 +783,8 @@ struct PingFrame {};
 struct ConnectionCloseFrame {
   uint64_t error_code = 0;
   std::string reason;
+  bool is_app = false;
+  uint64_t frame_type = 0;
 };
 
 /**
@@ -1041,12 +1043,20 @@ inline void SerializeFrame(std::vector<uint8_t> &buf, const QuicFrame &frame) {
           WriteVarInt(buf, static_cast<uint64_t>(FrameType::PING));
 
         } else if constexpr (std::is_same_v<T, ConnectionCloseFrame>) {
-          WriteVarInt(buf, static_cast<uint64_t>(FrameType::CONNECTION_CLOSE));
-          WriteVarInt(buf, f.error_code);
-          WriteVarInt(buf, 0);  // Frame Type
-          WriteVarInt(buf, f.reason.size());
-          WriteBytes(buf, reinterpret_cast<const uint8_t *>(f.reason.data()),
-                     f.reason.size());
+          if (f.is_app) {
+            WriteVarInt(buf, static_cast<uint64_t>(FrameType::CONNECTION_CLOSE_APP));
+            WriteVarInt(buf, f.error_code);
+            WriteVarInt(buf, f.reason.size());
+            WriteBytes(buf, reinterpret_cast<const uint8_t *>(f.reason.data()),
+                       f.reason.size());
+          } else {
+            WriteVarInt(buf, static_cast<uint64_t>(FrameType::CONNECTION_CLOSE));
+            WriteVarInt(buf, f.error_code);
+            WriteVarInt(buf, f.frame_type);
+            WriteVarInt(buf, f.reason.size());
+            WriteBytes(buf, reinterpret_cast<const uint8_t *>(f.reason.data()),
+                       f.reason.size());
+          }
 
         } else if constexpr (std::is_same_v<T, ResetStreamFrame>) {
           WriteVarInt(buf, static_cast<uint64_t>(FrameType::RESET_STREAM));
@@ -1337,10 +1347,10 @@ inline bool DeserializeFrame(const uint8_t *buf, size_t len, size_t &offset,
     case FrameType::CONNECTION_CLOSE:
     case FrameType::CONNECTION_CLOSE_APP: {
       ConnectionCloseFrame f;
+      f.is_app = (frame_type_raw == static_cast<uint8_t>(FrameType::CONNECTION_CLOSE_APP));
       if (!ReadVarInt(buf, len, offset, f.error_code)) return false;
-      if (frame_type_raw == 0x1c) {
-        uint64_t frame_type_close = 0;
-        if (!ReadVarInt(buf, len, offset, frame_type_close)) return false;
+      if (!f.is_app) {
+        if (!ReadVarInt(buf, len, offset, f.frame_type)) return false;
       }
       uint64_t reason_len = 0;
       if (!ReadVarInt(buf, len, offset, reason_len)) return false;
@@ -3714,6 +3724,10 @@ class QuicConnection {
     if (ret == 1 || (crypto_ctx_ && crypto_ctx_->ssl && SSL_is_init_finished(crypto_ctx_->ssl))) {
       crypto_ctx_->handshake_complete = true;
       ProcessPeerTransportParametersLocked();
+      if (is_server_ && !handshake_done_sent_) {
+        handshake_done_sent_ = true;
+        pkts.push_back(CreatePacketLocked({HandshakeDoneFrame{}}, 0));
+      }
     }
     return pkts;
   }
@@ -3926,14 +3940,23 @@ class QuicConnection {
    * @brief Creates a CONNECTION_CLOSE packet.
    */
   QuicPacket CreateClosePacket(uint64_t error_code = 0,
-                               const std::string &reason = "") {
+                               const std::string &reason = "",
+                               bool is_app = false,
+                               uint64_t frame_type = 0) {
     ConnectionCloseFrame close_frame;
     close_frame.error_code = error_code;
     close_frame.reason = reason;
+    close_frame.is_app = is_app;
+    close_frame.frame_type = frame_type;
 
     std::vector<QuicFrame> frames;
     frames.push_back(std::move(close_frame));
     return CreatePacket(std::move(frames));
+  }
+
+  QuicPacket CreateAppClosePacket(uint64_t error_code,
+                                  const std::string &reason = "") {
+    return CreateClosePacket(error_code, reason, true);
   }
 
   /**
@@ -4317,6 +4340,7 @@ class QuicConnection {
   uint64_t total_stream_bytes_sent_ = 0;
   uint64_t total_stream_bytes_read_ = 0;
   bool auto_flow_control_ = true;
+  bool handshake_done_sent_ = false;
   struct SentPacketInfo {
     uint64_t packet_number = 0;
     std::chrono::steady_clock::time_point send_time;
@@ -5404,6 +5428,15 @@ class QuicServer {
                     }
                   }
                 }
+              }
+            } else if constexpr (std::is_same_v<T, HandshakeDoneFrame>) {
+              if (conn) {
+                // RFC 9000 §19.20: A client MUST NOT send HANDSHAKE_DONE; PROTOCOL_VIOLATION (0x0a)
+                auto close_pkt = conn->CreateClosePacket(0x0a, "HANDSHAKE_DONE received by server");
+                auto bytes = conn->SerializePacket(close_pkt);
+                listener_.Send(peer, bytes);
+                conn->SetState(ConnectionState::Closed);
+                RemoveConnection(conn->GetLocalConnectionId());
               }
             }
           },

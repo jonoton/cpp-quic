@@ -3218,3 +3218,45 @@ TEST(StandardQUICComplianceTest, SplitCoalescedPacketsIgnoresPadding) {
   ASSERT_EQ(split.size(), 1u);
   EXPECT_EQ(split[0].size(), original_len);
 }
+
+TEST(StandardQUICComplianceTest, ConnectionCloseTransportVsApp) {
+  // 1. Transport Close (0x1c)
+  cppquic::ConnectionCloseFrame transport_close;
+  transport_close.error_code = 0x0a;
+  transport_close.reason = "Protocol violation";
+  transport_close.is_app = false;
+  transport_close.frame_type = 0x06;
+
+  std::vector<uint8_t> buf1;
+  cppquic::internal::SerializeFrame(buf1, transport_close);
+  EXPECT_EQ(buf1[0], 0x1c);
+
+  size_t offset = 0;
+  cppquic::QuicFrame out1;
+  ASSERT_TRUE(cppquic::internal::DeserializeFrame(buf1.data(), buf1.size(), offset, out1));
+  ASSERT_TRUE(std::holds_alternative<cppquic::ConnectionCloseFrame>(out1));
+  const auto &deser1 = std::get<cppquic::ConnectionCloseFrame>(out1);
+  EXPECT_FALSE(deser1.is_app);
+  EXPECT_EQ(deser1.error_code, 0x0a);
+  EXPECT_EQ(deser1.frame_type, 0x06);
+  EXPECT_EQ(deser1.reason, "Protocol violation");
+
+  // 2. Application Close (0x1d)
+  cppquic::ConnectionCloseFrame app_close;
+  app_close.error_code = 404;
+  app_close.reason = "Resource not found";
+  app_close.is_app = true;
+
+  std::vector<uint8_t> buf2;
+  cppquic::internal::SerializeFrame(buf2, app_close);
+  EXPECT_EQ(buf2[0], 0x1d);
+
+  offset = 0;
+  cppquic::QuicFrame out2;
+  ASSERT_TRUE(cppquic::internal::DeserializeFrame(buf2.data(), buf2.size(), offset, out2));
+  ASSERT_TRUE(std::holds_alternative<cppquic::ConnectionCloseFrame>(out2));
+  const auto &deser2 = std::get<cppquic::ConnectionCloseFrame>(out2);
+  EXPECT_TRUE(deser2.is_app);
+  EXPECT_EQ(deser2.error_code, 404);
+  EXPECT_EQ(deser2.reason, "Resource not found");
+}
