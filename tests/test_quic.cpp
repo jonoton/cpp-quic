@@ -3195,3 +3195,26 @@ TEST(CongestionControllerTest, CubicMaxCwndClamping) {
 
   EXPECT_LE(cubic.GetCongestionWindow(), max_cwnd);
 }
+
+TEST(StandardQUICComplianceTest, SplitCoalescedPacketsIgnoresPadding) {
+  // Construct a dummy Initial packet with long header
+  cppquic::QuicPacket pkt;
+  pkt.packet_type = 1; // Initial
+  pkt.connection_id = cppquic::internal::GenerateConnectionId(8);
+  pkt.source_connection_id = cppquic::internal::GenerateConnectionId(8);
+  pkt.packet_number = 1;
+  cppquic::PingFrame ping;
+  pkt.frames.push_back(ping);
+
+  auto serialized = pkt.Serialize();
+  size_t original_len = serialized.size();
+  EXPECT_GT(original_len, 0u);
+
+  // Pad datagram to 1200 bytes with zeroes
+  std::vector<uint8_t> padded = serialized;
+  padded.resize(1200, 0x00);
+
+  auto split = cppquic::QuicPacket::SplitCoalescedPackets(padded);
+  ASSERT_EQ(split.size(), 1u);
+  EXPECT_EQ(split[0].size(), original_len);
+}

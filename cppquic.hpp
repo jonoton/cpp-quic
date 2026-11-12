@@ -1766,6 +1766,15 @@ struct QuicPacket {
     size_t offset = 0;
 
     while (offset < len) {
+      bool all_zeros = true;
+      for (size_t i = offset; i < len; ++i) {
+        if (buf[i] != 0) {
+          all_zeros = false;
+          break;
+        }
+      }
+      if (all_zeros) break;
+
       size_t packet_start = offset;
       uint8_t first = 0;
       if (!internal::ReadUint8(buf, len, offset, first)) break;
@@ -5930,6 +5939,9 @@ class QuicClient {
     auto pkts = new_conn->ProcessCrypto(0, {}, 0);
     for (const auto &pkt : pkts) {
       auto bytes = new_conn->SerializePacket(pkt);
+      if (pkt.packet_type == 1 && bytes.size() < 1200) {
+        bytes.resize(1200, 0x00);
+      }
       new_conn->AddBytesSent(bytes.size());
       sender_.Send(host, port, bytes);
     }
@@ -6253,6 +6265,9 @@ class QuicClient {
                     pkt.packet_type == 2 ? 2 : (pkt.packet_type == 0 ? 3 : 0));
                 for (const auto &pkt_out : pkts) {
                   auto bytes = conn->SerializePacket(pkt_out);
+                  if (pkt_out.packet_type == 1 && bytes.size() < 1200) {
+                    bytes.resize(1200, 0x00);
+                  }
                   conn->AddBytesSent(bytes.size());
                   sender_.Send(server_address_, bytes);
                 }
@@ -6526,6 +6541,9 @@ class QuicClient {
     size_t retransmit_burst = 0;
     for (auto &pkt : retransmits) {
       auto bytes = conn->SerializePacket(pkt);
+      if (pkt.packet_type == 1 && bytes.size() < 1200) {
+        bytes.resize(1200, 0x00);
+      }
       if (!conn->CanSend(bytes.size())) {
         break;
       }
