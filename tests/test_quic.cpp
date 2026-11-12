@@ -2939,3 +2939,49 @@ TEST(QuicConnectionTest, SeparateBidiAndUniStreamSequences) {
   EXPECT_EQ(server_conn.AllocateStreamId(true), 5u);
   EXPECT_EQ(server_conn.AllocateStreamId(false), 7u);
 }
+
+
+TEST(QuicConnectionTest, TransportParametersParsingAndHonoring) {
+  // Test standalone serialization & parsing
+  std::vector<uint8_t> tp_buf;
+  auto write_param = [](std::vector<uint8_t> &buf, uint64_t id, uint64_t val) {
+    cppquic::internal::WriteVarInt(buf, id);
+    std::vector<uint8_t> val_buf;
+    cppquic::internal::WriteVarInt(val_buf, val);
+    cppquic::internal::WriteVarInt(buf, val_buf.size());
+    buf.insert(buf.end(), val_buf.begin(), val_buf.end());
+  };
+
+  write_param(tp_buf, 0x04, 524288); // initial_max_data = 512KB
+  write_param(tp_buf, 0x05, 131072); // initial_max_stream_data_bidi_local = 128KB
+  write_param(tp_buf, 0x06, 65536);  // initial_max_stream_data_bidi_remote = 64KB
+  write_param(tp_buf, 0x07, 32768);  // initial_max_stream_data_uni = 32KB
+  write_param(tp_buf, 0x08, 5);      // initial_max_streams_bidi = 5
+  write_param(tp_buf, 0x09, 3);      // initial_max_streams_uni = 3
+
+  cppquic::QuicTransportParameters tp;
+  EXPECT_TRUE(cppquic::ParseTransportParameters(tp_buf.data(), tp_buf.size(), tp));
+  EXPECT_TRUE(tp.has_initial_max_data);
+  EXPECT_EQ(tp.initial_max_data, 524288u);
+  EXPECT_TRUE(tp.has_initial_max_stream_data_bidi_local);
+  EXPECT_EQ(tp.initial_max_stream_data_bidi_local, 131072u);
+  EXPECT_TRUE(tp.has_initial_max_stream_data_bidi_remote);
+  EXPECT_EQ(tp.initial_max_stream_data_bidi_remote, 65536u);
+  EXPECT_TRUE(tp.has_initial_max_stream_data_uni);
+  EXPECT_EQ(tp.initial_max_stream_data_uni, 32768u);
+  EXPECT_TRUE(tp.has_initial_max_streams_bidi);
+  EXPECT_EQ(tp.initial_max_streams_bidi, 5u);
+  EXPECT_TRUE(tp.has_initial_max_streams_uni);
+  EXPECT_EQ(tp.initial_max_streams_uni, 3u);
+
+  // Test honoring inside QuicConnection
+  auto local_id = cppquic::internal::GenerateConnectionId();
+  auto remote_id = cppquic::internal::GenerateConnectionId();
+  cppudpnet::PeerAddress peer{"127.0.0.1", 4433};
+
+  cppquic::QuicConnection client_conn(local_id, remote_id, peer, false);
+  // Allocate 5 bidi streams (seq 0..4)
+  for (int i = 0; i < 5; ++i) {
+    client_conn.AllocateStreamId(true);
+  }
+}

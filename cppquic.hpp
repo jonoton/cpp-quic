@@ -1387,6 +1387,99 @@ int QuicAlpnSelectCallback(SSL *ssl, const unsigned char **out,
                            unsigned char *outlen, const unsigned char *in,
                            unsigned int inlen, void *arg);
 
+struct QuicTransportParameters {
+  uint64_t max_idle_timeout = 0;
+  uint64_t max_udp_payload_size = 65527;
+  uint64_t initial_max_data = 0;
+  uint64_t initial_max_stream_data_bidi_local = 0;
+  uint64_t initial_max_stream_data_bidi_remote = 0;
+  uint64_t initial_max_stream_data_uni = 0;
+  uint64_t initial_max_streams_bidi = 0;
+  uint64_t initial_max_streams_uni = 0;
+  uint64_t ack_delay_exponent = 3;
+  uint64_t max_ack_delay = 25;
+  uint64_t active_connection_id_limit = 2;
+
+  bool has_initial_max_data = false;
+  bool has_initial_max_stream_data_bidi_local = false;
+  bool has_initial_max_stream_data_bidi_remote = false;
+  bool has_initial_max_stream_data_uni = false;
+  bool has_initial_max_streams_bidi = false;
+  bool has_initial_max_streams_uni = false;
+};
+
+inline bool ParseTransportParameters(const uint8_t *buf, size_t len,
+                                     QuicTransportParameters &params) {
+  size_t offset = 0;
+  while (offset < len) {
+    uint64_t param_id = 0;
+    if (!ReadVarInt(buf, len, offset, param_id)) return false;
+    uint64_t param_len = 0;
+    if (!ReadVarInt(buf, len, offset, param_len)) return false;
+    if (offset + param_len > len) return false;
+
+    size_t val_start = offset;
+    size_t val_end = offset + param_len;
+    offset = val_end;
+
+    auto read_varint_val = [&](uint64_t &out_val) -> bool {
+      size_t vo = val_start;
+      return ReadVarInt(buf, val_end, vo, out_val);
+    };
+
+    switch (param_id) {
+      case 0x01:
+        read_varint_val(params.max_idle_timeout);
+        break;
+      case 0x03:
+        read_varint_val(params.max_udp_payload_size);
+        break;
+      case 0x04:
+        if (read_varint_val(params.initial_max_data)) {
+          params.has_initial_max_data = true;
+        }
+        break;
+      case 0x05:
+        if (read_varint_val(params.initial_max_stream_data_bidi_local)) {
+          params.has_initial_max_stream_data_bidi_local = true;
+        }
+        break;
+      case 0x06:
+        if (read_varint_val(params.initial_max_stream_data_bidi_remote)) {
+          params.has_initial_max_stream_data_bidi_remote = true;
+        }
+        break;
+      case 0x07:
+        if (read_varint_val(params.initial_max_stream_data_uni)) {
+          params.has_initial_max_stream_data_uni = true;
+        }
+        break;
+      case 0x08:
+        if (read_varint_val(params.initial_max_streams_bidi)) {
+          params.has_initial_max_streams_bidi = true;
+        }
+        break;
+      case 0x09:
+        if (read_varint_val(params.initial_max_streams_uni)) {
+          params.has_initial_max_streams_uni = true;
+        }
+        break;
+      case 0x0a:
+        read_varint_val(params.ack_delay_exponent);
+        break;
+      case 0x0b:
+        read_varint_val(params.max_ack_delay);
+        break;
+      case 0x0e:
+        read_varint_val(params.active_connection_id_limit);
+        break;
+      default:
+        break;
+    }
+  }
+  return true;
+}
+
 void SetQuicTransportParams(SSL *ssl);
 
 // Returns the shared singleton SSL_CTX for outgoing QUIC client connections.
@@ -1494,6 +1587,9 @@ inline void DeriveStatelessResetToken(const ConnectionId &cid,
   std::memcpy(token, tok.data(), 16);
 }
 }  // namespace internal
+
+using internal::QuicTransportParameters;
+using internal::ParseTransportParameters;
 
 struct QuicPacket {
   uint8_t packet_type =
@@ -3146,7 +3242,20 @@ class QuicConnection {
 
     auto stream = std::make_shared<QuicStream>(
         stream_id, profile_.initial_max_stream_data);
-    stream->SetMaxSendOffset(profile_.initial_max_stream_data);
+    uint64_t init_send_limit = profile_.initial_max_stream_data;
+    bool locally_initiated = is_server_ ? !is_client_init : is_client_init;
+    if (bidi) {
+      if (locally_initiated && peer_transport_params_.has_initial_max_stream_data_bidi_local) {
+        init_send_limit = peer_initial_max_stream_data_bidi_local_;
+      } else if (!locally_initiated && peer_transport_params_.has_initial_max_stream_data_bidi_remote) {
+        init_send_limit = peer_initial_max_stream_data_bidi_remote_;
+      }
+    } else {
+      if (locally_initiated && peer_transport_params_.has_initial_max_stream_data_uni) {
+        init_send_limit = peer_initial_max_stream_data_uni_;
+      }
+    }
+    stream->SetMaxSendOffset(init_send_limit);
     if (peer_initiated && !bidi) {
       stream->SetState(StreamState::HalfClosedLocal);
     }
@@ -3178,6 +3287,15 @@ class QuicConnection {
    */
   uint64_t AllocateStreamId(bool bidirectional) {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (bidirectional) {
+      if (next_stream_bidi_sequence_ >= peer_max_streams_bidi_) {
+        throw std::runtime_error("Peer bidirectional stream limit reached");
+      }
+    } else {
+      if (next_stream_uni_sequence_ >= peer_max_streams_uni_) {
+        throw std::runtime_error("Peer unidirectional stream limit reached");
+      }
+    }
     StreamType type;
     uint64_t seq = 0;
     if (is_server_) {
@@ -3519,8 +3637,9 @@ class QuicConnection {
       }
     }
 
-    if (ret == 1) {
+    if (ret == 1 || (crypto_ctx_ && crypto_ctx_->ssl && SSL_is_init_finished(crypto_ctx_->ssl))) {
       crypto_ctx_->handshake_complete = true;
+      ProcessPeerTransportParametersLocked();
     }
     return pkts;
   }
@@ -4205,6 +4324,97 @@ class QuicConnection {
   std::map<int, uint64_t> crypto_rx_next_offset_;
   // Out-of-order fragments: level -> map<offset, data>
   std::map<int, std::map<uint64_t, std::vector<uint8_t>>> crypto_rx_ooo_;
+
+ public:
+  void ProcessPeerTransportParametersLocked() {
+    if (!crypto_ctx_ || !crypto_ctx_->ssl) return;
+    const uint8_t *data = nullptr;
+    size_t len = 0;
+    SSL_get_peer_quic_transport_params(crypto_ctx_->ssl, &data, &len);
+    if (!data || len == 0) return;
+
+    QuicTransportParameters tp;
+    if (!ParseTransportParameters(data, len, tp)) {
+      internal::Log(LogSeverity::Warn, "QuicConnection",
+                    "Failed to parse peer transport parameters");
+      return;
+    }
+
+    peer_transport_params_ = tp;
+    peer_transport_params_received_ = true;
+
+    if (tp.has_initial_max_data) {
+      max_send_data_ = tp.initial_max_data;
+    }
+    if (tp.has_initial_max_streams_bidi) {
+      peer_max_streams_bidi_ = tp.initial_max_streams_bidi;
+    }
+    if (tp.has_initial_max_streams_uni) {
+      peer_max_streams_uni_ = tp.initial_max_streams_uni;
+    }
+    if (tp.has_initial_max_stream_data_bidi_local) {
+      peer_initial_max_stream_data_bidi_local_ =
+          tp.initial_max_stream_data_bidi_local;
+    }
+    if (tp.has_initial_max_stream_data_bidi_remote) {
+      peer_initial_max_stream_data_bidi_remote_ =
+          tp.initial_max_stream_data_bidi_remote;
+    }
+    if (tp.has_initial_max_stream_data_uni) {
+      peer_initial_max_stream_data_uni_ = tp.initial_max_stream_data_uni;
+    }
+
+    for (auto &[id, stream] : streams_) {
+      bool is_client_init = IsClientInitiated(id);
+      bool locally_initiated = is_server_ ? !is_client_init : is_client_init;
+      bool bidi = IsBidirectional(id);
+      if (bidi) {
+        if (locally_initiated && tp.has_initial_max_stream_data_bidi_local) {
+          stream->SetMaxSendOffset(tp.initial_max_stream_data_bidi_local);
+        } else if (!locally_initiated && tp.has_initial_max_stream_data_bidi_remote) {
+          stream->SetMaxSendOffset(tp.initial_max_stream_data_bidi_remote);
+        }
+      } else {
+        if (locally_initiated && tp.has_initial_max_stream_data_uni) {
+          stream->SetMaxSendOffset(tp.initial_max_stream_data_uni);
+        }
+      }
+    }
+  }
+
+  void ProcessPeerTransportParameters() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    ProcessPeerTransportParametersLocked();
+  }
+
+  const QuicTransportParameters &GetPeerTransportParameters() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return peer_transport_params_;
+  }
+
+  bool HasPeerTransportParameters() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return peer_transport_params_received_;
+  }
+
+  uint64_t GetPeerMaxStreamsBidi() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return peer_max_streams_bidi_;
+  }
+
+  uint64_t GetPeerMaxStreamsUni() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return peer_max_streams_uni_;
+  }
+
+ private:
+  QuicTransportParameters peer_transport_params_;
+  bool peer_transport_params_received_ = false;
+  uint64_t peer_max_streams_bidi_ = 100;
+  uint64_t peer_max_streams_uni_ = 100;
+  uint64_t peer_initial_max_stream_data_bidi_local_ = 65536;
+  uint64_t peer_initial_max_stream_data_bidi_remote_ = 65536;
+  uint64_t peer_initial_max_stream_data_uni_ = 65536;
 };
 
 namespace internal {
