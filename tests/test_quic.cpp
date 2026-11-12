@@ -732,6 +732,23 @@ TEST(QuicStreamTest, Reset) {
   EXPECT_EQ(stream.GetState(), cppquic::StreamState::Closed);
 }
 
+TEST(QuicConnectionTest, CleanupClosedStreams) {
+  auto local_id = cppquic::internal::GenerateConnectionId();
+  auto remote_id = cppquic::internal::GenerateConnectionId();
+  cppudpnet::PeerAddress peer{"127.0.0.1", 4433};
+
+  cppquic::QuicConnection conn(local_id, remote_id, peer, false);
+  auto stream = conn.GetOrCreateStream(4);
+  EXPECT_EQ(conn.GetStreamIds().size(), 1u);
+
+  stream->Reset(0);
+  EXPECT_EQ(stream->GetState(), cppquic::StreamState::Closed);
+
+  conn.CleanupClosedStreams();
+  EXPECT_EQ(conn.GetStreamIds().size(), 0u);
+  EXPECT_EQ(conn.GetStats().streams_closed, 1u);
+}
+
 // ============================================================================
 // QuicConnection Tests
 // ============================================================================

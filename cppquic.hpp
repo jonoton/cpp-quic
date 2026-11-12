@@ -3499,6 +3499,17 @@ class QuicConnection {
         }
         sent_packets_.erase(it);
         acked++;
+
+        // Clean up retransmitted_packets_ entries chain for acknowledged packet
+        uint64_t curr = pkt_num;
+        while (true) {
+          auto rit = retransmitted_packets_.find(curr);
+          if (rit == retransmitted_packets_.end()) break;
+          uint64_t next_pn = rit->second;
+          retransmitted_packets_.erase(rit);
+          curr = next_pn;
+        }
+        retransmitted_packets_.erase(target_pn);
       }
     }
     return acked;
@@ -3732,7 +3743,7 @@ class QuicConnection {
     if (state_ == ConnectionState::Closed) {
       stats.streams_closed = total_streams_opened_;
     } else {
-      uint64_t closed = 0;
+      uint64_t closed = total_streams_closed_;
       for (const auto &[id, stream] : streams_) {
         if (stream->GetState() == StreamState::Closed) {
           closed++;
@@ -3967,9 +3978,25 @@ class QuicConnection {
   }
 
   /**
+   * @brief Erases closed/finished streams to free memory.
+   */
+  void CleanupClosedStreams() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    for (auto it = streams_.begin(); it != streams_.end();) {
+      if (it->second->GetState() == StreamState::Closed) {
+        total_streams_closed_++;
+        it = streams_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  /**
    * @brief Pulls stream frames and queues them as packets.
    */
   void GenerateStreamPackets() {
+    CleanupClosedStreams();
     std::lock_guard<std::mutex> lock(mtx_);
     for (auto &[stream_id, stream] : streams_) {
       while (true) {
@@ -5049,7 +5076,8 @@ class QuicServer {
     std::lock_guard<std::mutex> lock(connections_mtx_);
     auto it = connections_.find(id);
     if (it != connections_.end()) {
-      auto cs = it->second->GetStats();
+      auto conn = it->second;
+      auto cs = conn->GetStats();
       accum_bytes_sent_ += cs.bytes_sent;
       accum_bytes_received_ += cs.bytes_received;
       accum_packets_sent_ += cs.packets_sent;
@@ -5058,6 +5086,14 @@ class QuicServer {
       accum_streams_closed_ += cs.streams_closed;
       accum_retransmissions_ += cs.retransmissions;
       connections_.erase(it);
+
+      for (auto dcid_it = dcid_to_conn_.begin(); dcid_it != dcid_to_conn_.end();) {
+        if (dcid_it->second == conn || !dcid_it->second) {
+          dcid_it = dcid_to_conn_.erase(dcid_it);
+        } else {
+          ++dcid_it;
+        }
+      }
     }
   }
 
