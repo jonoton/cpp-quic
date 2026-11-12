@@ -30,7 +30,10 @@ if(CPPQUIC_USE_LIBRESSL)
         set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)
         set(CMAKE_POLICY_DEFAULT_CMP194 NEW)
 
-        set(CPPQUIC_LIBRESSL_VERSION "3.9.2" CACHE STRING "Version of LibreSSL to use")
+        set(CPPQUIC_LIBRESSL_DEFAULT_VERSION "4.4.1")
+        set(CPPQUIC_LIBRESSL_DEFAULT_SHA256 "290cdf1b53c086255dc302f118b98602a444e9ae6d11e9bfdd8c9b1b60aa3a22")
+        set(CPPQUIC_LIBRESSL_VERSION "${CPPQUIC_LIBRESSL_DEFAULT_VERSION}" CACHE STRING "Version of LibreSSL to use")
+        set(CPPQUIC_LIBRESSL_SHA256 "" CACHE STRING "Optional SHA256 checksum for LibreSSL archive")
 
         # Disable LibreSSL apps and tests to keep build times fast
         set(LIBRESSL_APPS OFF CACHE BOOL "Build LibreSSL apps" FORCE)
@@ -43,9 +46,17 @@ if(CPPQUIC_USE_LIBRESSL)
             set(ENABLE_ASM OFF CACHE BOOL "Enable assembly" FORCE)
         endif()
 
+        set(_cppquic_libressl_hash_arg "")
+        if(CPPQUIC_LIBRESSL_SHA256)
+            set(_cppquic_libressl_hash_arg URL_HASH "SHA256=${CPPQUIC_LIBRESSL_SHA256}")
+        elseif(CPPQUIC_LIBRESSL_VERSION STREQUAL "${CPPQUIC_LIBRESSL_DEFAULT_VERSION}")
+            set(_cppquic_libressl_hash_arg URL_HASH "SHA256=${CPPQUIC_LIBRESSL_DEFAULT_SHA256}")
+        endif()
+
         FetchContent_Declare(
             libressl
             URL "https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-${CPPQUIC_LIBRESSL_VERSION}.tar.gz"
+            ${_cppquic_libressl_hash_arg}
         )
         FetchContent_MakeAvailable(libressl)
 
@@ -55,8 +66,10 @@ if(CPPQUIC_USE_LIBRESSL)
             file(READ "${PATCH_FILE}" FILE_CONTENT)
             if(NOT FILE_CONTENT MATCHES "getsockopt\\(\\(SOCKET\\)fd")
                 string(REGEX REPLACE "static int[ \t\r\n]+is_socket\\(int fd\\)[ \t\r\n]*\\{[^}]*if[ \t\r\n]*\\([^{}]*\\)[ \t\r\n]*\\{[^{}]*\\}[^{}]*\\}" "static int\nis_socket(int fd)\n{\n\tint optval;\n\tint optlen = sizeof(optval);\n\tif (getsockopt((SOCKET)fd, SOL_SOCKET, SO_TYPE, (char *)&optval, &optlen) == 0) {\n\t\treturn 1; /* fd is a socket */\n\t}\n\treturn 0; /* fd is not a socket */\n}" MODIFIED_CONTENT "${FILE_CONTENT}")
-                file(WRITE "${PATCH_FILE}" "${MODIFIED_CONTENT}")
-                message(STATUS "[cppquic] Patched LibreSSL posix_win.c to prevent Debug CRT crash")
+                if(NOT MODIFIED_CONTENT STREQUAL FILE_CONTENT)
+                    file(WRITE "${PATCH_FILE}" "${MODIFIED_CONTENT}")
+                    message(STATUS "[cppquic] Patched LibreSSL posix_win.c to prevent Debug CRT crash")
+                endif()
             endif()
         endif()
 
@@ -108,7 +121,7 @@ if(CPPQUIC_BUILD_TESTS)
     FetchContent_Declare(
       googletest
       GIT_REPOSITORY https://github.com/google/googletest.git
-      GIT_TAG v1.14.0
+      GIT_TAG v1.18.0
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
