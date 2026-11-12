@@ -2829,3 +2829,88 @@ TEST(IntegrationTest, MultiStreamOutOfOrderPackets) {
   proxy.Stop();
   server.Stop();
 }
+
+
+TEST(LimitsAndFlowControlTest, PeerStreamLimitsAndDirectionality) {
+  auto local_id = cppquic::internal::GenerateConnectionId();
+  auto remote_id = cppquic::internal::GenerateConnectionId();
+  cppudpnet::PeerAddress peer{"127.0.0.1", 4433};
+
+  // Server connection (peer is client)
+  cppquic::QuicProfile profile;
+  profile.max_streams_bidi = 2;
+  profile.max_streams_uni = 2;
+  cppquic::QuicConnection server_conn(local_id, remote_id, peer, true);
+  server_conn.ApplyProfile(profile);
+
+  // Client-initiated bidi streams: 0, 4 are within limit 2; 8 exceeds limit
+  auto s0 = server_conn.GetOrCreateStream(0);
+  EXPECT_NE(s0, nullptr);
+  auto s4 = server_conn.GetOrCreateStream(4);
+  EXPECT_NE(s4, nullptr);
+  auto s8 = server_conn.GetOrCreateStream(8);
+  EXPECT_EQ(s8, nullptr);
+
+  // Client-initiated uni streams: 2, 6 are within limit 2; 10 exceeds limit
+  auto s2 = server_conn.GetOrCreateStream(2);
+  EXPECT_NE(s2, nullptr);
+  EXPECT_EQ(s2->GetState(), cppquic::StreamState::HalfClosedLocal);
+  auto s6 = server_conn.GetOrCreateStream(6);
+  EXPECT_NE(s6, nullptr);
+  EXPECT_EQ(s6->GetState(), cppquic::StreamState::HalfClosedLocal);
+  auto s10 = server_conn.GetOrCreateStream(10);
+  EXPECT_EQ(s10, nullptr);
+}
+
+TEST(LimitsAndFlowControlTest, StreamFrame64BitOverflow) {
+  cppquic::QuicStream stream(0, 65536);
+  cppquic::StreamFrame frame;
+  frame.stream_id = 0;
+  frame.offset = UINT64_MAX - 10;
+  frame.data = std::vector<uint8_t>(20, 'A');
+  // frame.offset + frame.data.size() overflows uint64_t
+  EXPECT_FALSE(stream.OnStreamFrame(frame));
+}
+
+TEST(LimitsAndFlowControlTest, ConnectionLevelMaxDataEnforcement) {
+  auto local_id = cppquic::internal::GenerateConnectionId();
+  auto remote_id = cppquic::internal::GenerateConnectionId();
+  cppudpnet::PeerAddress peer{"127.0.0.1", 4433};
+
+  cppquic::QuicProfile profile;
+  profile.initial_max_data = 1000;
+  cppquic::QuicConnection conn(local_id, remote_id, peer, true);
+  conn.ApplyProfile(profile);
+
+  EXPECT_TRUE(conn.CheckAndAddStreamBytesReceived(500));
+  EXPECT_EQ(conn.GetTotalStreamBytesReceived(), 500u);
+  EXPECT_TRUE(conn.CheckAndAddStreamBytesReceived(500));
+  EXPECT_EQ(conn.GetTotalStreamBytesReceived(), 1000u);
+  // Exceeds initial_max_data
+  EXPECT_FALSE(conn.CheckAndAddStreamBytesReceived(1));
+
+  // Draining/reading bytes extends connection max data
+  conn.AddBytesRead(200);
+  EXPECT_TRUE(conn.CheckAndAddStreamBytesReceived(200));
+  EXPECT_FALSE(conn.CheckAndAddStreamBytesReceived(1));
+}
+
+TEST(LimitsAndFlowControlTest, CapPending1RttPackets) {
+  auto local_id = cppquic::internal::GenerateConnectionId();
+  auto remote_id = cppquic::internal::GenerateConnectionId();
+  cppudpnet::PeerAddress peer{"127.0.0.1", 4433};
+
+  cppquic::QuicConnection conn(local_id, remote_id, peer, true);
+  // Short header packet before handshake complete (packet_type = 0)
+  cppquic::QuicPacket out;
+  std::vector<uint8_t> dummy_1rtt(2000, 0x42); // Short header dummy
+
+  for (size_t i = 0; i < 70; ++i) {
+    bool was_buffered = false;
+    conn.DeserializePacket(dummy_1rtt, out, was_buffered);
+  }
+
+  auto buffered = conn.DrainPending1RawPackets();
+  // Count is capped at 64
+  EXPECT_LE(buffered.size(), 64u);
+}

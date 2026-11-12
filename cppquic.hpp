@@ -1963,6 +1963,30 @@ class QuicStream {
   }
 
   /**
+   * @brief Sets stream state.
+   */
+  void SetState(StreamState state) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    state_ = state;
+  }
+
+  /**
+   * @brief Gets maximum observed byte offset received on stream.
+   */
+  uint64_t GetMaxObservedOffset() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return max_observed_offset_;
+  }
+
+  /**
+   * @brief Updates maximum observed byte offset received on stream.
+   */
+  void SetMaxObservedOffset(uint64_t offset) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    max_observed_offset_ = std::max(max_observed_offset_, offset);
+  }
+
+  /**
    * @brief Gets the maximum allowed send offset (flow control limit set by
    * peer).
    * @return The maximum byte offset allowed to be sent.
@@ -2103,6 +2127,10 @@ class QuicStream {
     std::lock_guard<std::mutex> lock(mtx_);
     if (state_ == StreamState::HalfClosedRemote ||
         state_ == StreamState::Closed) {
+      return false;
+    }
+
+    if (UINT64_MAX - frame.offset < frame.data.size()) {
       return false;
     }
 
@@ -2267,6 +2295,7 @@ class QuicStream {
   uint64_t last_sent_max_recv_offset_;
   std::map<uint64_t, std::vector<uint8_t>> recv_buffer_;  // offset -> data
   std::vector<uint8_t> read_buffer_;                      // contiguous data
+  uint64_t max_observed_offset_ = 0;
 
   bool fin_received_ = false;
   uint64_t fin_offset_ = 0;
@@ -3098,9 +3127,29 @@ class QuicConnection {
     auto it = streams_.find(stream_id);
     if (it != streams_.end()) return it->second;
 
+    bool is_client_init = IsClientInitiated(stream_id);
+    bool peer_initiated = is_server_ ? is_client_init : !is_client_init;
+    bool bidi = IsBidirectional(stream_id);
+
+    if (peer_initiated) {
+      uint64_t stream_idx = stream_id >> 2;
+      if (bidi) {
+        if (stream_idx >= profile_.max_streams_bidi) {
+          return nullptr;
+        }
+      } else {
+        if (stream_idx >= profile_.max_streams_uni) {
+          return nullptr;
+        }
+      }
+    }
+
     auto stream = std::make_shared<QuicStream>(
         stream_id, profile_.initial_max_stream_data);
     stream->SetMaxSendOffset(profile_.initial_max_stream_data);
+    if (peer_initiated && !bidi) {
+      stream->SetState(StreamState::HalfClosedLocal);
+    }
     streams_[stream_id] = stream;
     total_streams_opened_++;
     return stream;
@@ -3309,8 +3358,12 @@ class QuicConnection {
         } else {
           // 1-RTT packet arrived before handshake is complete — buffer it
           // for replay once 1-RTT keys are available (RFC 9001 §5.7).
-          pending_1rtt_packets_.push_back(data);
-          was_buffered = true;
+          if (pending_1rtt_packets_.size() < kMaxPending1RttPackets &&
+              pending_1rtt_bytes_ + data.size() <= kMaxPending1RttBytes) {
+            pending_1rtt_bytes_ += data.size();
+            pending_1rtt_packets_.push_back(data);
+            was_buffered = true;
+          }
           return false;
         }
       }
@@ -3348,6 +3401,7 @@ class QuicConnection {
     std::lock_guard<std::mutex> lock(mtx_);
     std::vector<std::vector<uint8_t>> result;
     std::swap(result, pending_1rtt_packets_);
+    pending_1rtt_bytes_ = 0;
     return result;
   }
 
@@ -3932,6 +3986,21 @@ class QuicConnection {
     total_stream_bytes_read_ += bytes;
   }
 
+  bool CheckAndAddStreamBytesReceived(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (UINT64_MAX - total_stream_bytes_received_ < bytes ||
+        total_stream_bytes_received_ + bytes > profile_.initial_max_data + total_stream_bytes_read_) {
+      return false;
+    }
+    total_stream_bytes_received_ += bytes;
+    return true;
+  }
+
+  uint64_t GetTotalStreamBytesReceived() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return total_stream_bytes_received_;
+  }
+
   /**
    * @brief Gets maximum receive limit.
    * @return Max recv data offset limit.
@@ -4100,7 +4169,11 @@ class QuicConnection {
 
   // Short-header (1-RTT) packets that arrived before handshake_complete.
   // Replayed immediately after 1-RTT keys are available.
+  static constexpr size_t kMaxPending1RttPackets = 64;
+  static constexpr size_t kMaxPending1RttBytes = 128 * 1024;
+  size_t pending_1rtt_bytes_ = 0;
   std::vector<std::vector<uint8_t>> pending_1rtt_packets_;
+  uint64_t total_stream_bytes_received_ = 0;
 
   // Stats
   uint64_t bytes_sent_ = 0;
@@ -5007,7 +5080,34 @@ class QuicServer {
 
   void HandleStreamFrame(std::shared_ptr<QuicConnection> conn,
                          const StreamFrame &frame) {
+    if (!conn) return;
+
+    bool is_client_init = IsClientInitiated(frame.stream_id);
+    bool peer_initiated = conn->IsServer() ? is_client_init : !is_client_init;
+    if (!peer_initiated && !IsBidirectional(frame.stream_id)) {
+      return;
+    }
+
     auto stream = conn->GetOrCreateStream(frame.stream_id);
+    if (!stream) {
+      return;
+    }
+
+    if (UINT64_MAX - frame.offset < frame.data.size()) {
+      return;
+    }
+    uint64_t frame_end = frame.offset + frame.data.size();
+    uint64_t stream_max = stream->GetMaxObservedOffset();
+    if (frame_end > stream_max) {
+      uint64_t delta = frame_end - stream_max;
+      if (!conn->CheckAndAddStreamBytesReceived(delta)) {
+        internal::Log(LogSeverity::Error, "QuicServer",
+                      "Connection-level flow control limit exceeded");
+        return;
+      }
+      stream->SetMaxObservedOffset(frame_end);
+    }
+
     bool ok = stream->OnStreamFrame(frame);
 
     // Send ACK
@@ -5764,7 +5864,32 @@ class QuicClient {
                 connection_->Touch();
                 connection_->AddBytesReceived(f.data.size());
 
+                bool is_client_init = IsClientInitiated(f.stream_id);
+                bool peer_initiated = connection_->IsServer() ? is_client_init : !is_client_init;
+                if (!peer_initiated && !IsBidirectional(f.stream_id)) {
+                  return;
+                }
+
                 auto stream = connection_->GetOrCreateStream(f.stream_id);
+                if (!stream) {
+                  return;
+                }
+
+                if (UINT64_MAX - f.offset < f.data.size()) {
+                  return;
+                }
+                uint64_t frame_end = f.offset + f.data.size();
+                uint64_t stream_max = stream->GetMaxObservedOffset();
+                if (frame_end > stream_max) {
+                  uint64_t delta = frame_end - stream_max;
+                  if (!connection_->CheckAndAddStreamBytesReceived(delta)) {
+                    internal::Log(LogSeverity::Error, "QuicClient",
+                                  "Connection-level flow control limit exceeded");
+                    return;
+                  }
+                  stream->SetMaxObservedOffset(frame_end);
+                }
+
                 bool ok = stream->OnStreamFrame(f);
 
                 // Send ACK
