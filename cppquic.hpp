@@ -2753,6 +2753,11 @@ class CubicCongestionController : public CongestionController {
 
       cwnd_ += std::max(cubic_increment, reno_increment);
     }
+
+    const size_t MAX_CWND = max_cwnd_;
+    if (cwnd_ > MAX_CWND) {
+      cwnd_ = MAX_CWND;
+    }
   }
 
   void OnPacketsLost(const std::vector<LostPacketInfo> &lost_packets,
@@ -5595,6 +5600,9 @@ class QuicServer {
       size_t retransmit_burst = 0;
       for (auto &pkt : retransmits) {
         auto bytes = conn->SerializePacket(pkt);
+        if (!conn->CanSend(bytes.size())) {
+          break;
+        }
         conn->AddBytesSent(bytes.size());
         listener_.Send(conn->GetPeer(), bytes);
         retransmit_burst++;
@@ -6518,6 +6526,9 @@ class QuicClient {
     size_t retransmit_burst = 0;
     for (auto &pkt : retransmits) {
       auto bytes = conn->SerializePacket(pkt);
+      if (!conn->CanSend(bytes.size())) {
+        break;
+      }
       conn->AddBytesSent(bytes.size());
       sender_.Send(server_address_, bytes);
       retransmit_burst++;

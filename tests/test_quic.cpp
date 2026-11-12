@@ -3181,3 +3181,17 @@ TEST(QuicClientThreadSafetyTest, ConcurrentConnectionAccess) {
     t.join();
   }
 }
+
+TEST(CongestionControllerTest, CubicMaxCwndClamping) {
+  size_t max_cwnd = 50000;
+  cppquic::CubicCongestionController cubic(1200, max_cwnd);
+  auto now = std::chrono::steady_clock::now();
+
+  // Ack many packets to grow cwnd beyond max_cwnd
+  for (int i = 0; i < 500; ++i) {
+    cubic.OnPacketSent(i, 1200);
+    cubic.OnPacketAcked(i, 1200, now, now + std::chrono::milliseconds(i * 10));
+  }
+
+  EXPECT_LE(cubic.GetCongestionWindow(), max_cwnd);
+}
