@@ -274,6 +274,21 @@ TEST(QuicPacketTest, SerializeDeserializeEncrypted) {
   EXPECT_EQ(frame.data, sf.data);
 }
 
+TEST(QuicPacketTest, DeserializeAckFrameHugeRangeRejected) {
+  // ACK frame with largest_acknowledged = 1,000,000 and first_ack_range = 1,000,000
+  std::vector<uint8_t> buf;
+  cppquic::internal::WriteVarInt(buf, static_cast<uint64_t>(cppquic::FrameType::ACK));
+  cppquic::internal::WriteVarInt(buf, 1000000); // largest_acknowledged
+  cppquic::internal::WriteVarInt(buf, 0);       // ack_delay
+  cppquic::internal::WriteVarInt(buf, 0);       // ack_range_count
+  cppquic::internal::WriteVarInt(buf, 1000000); // first_ack_range (> 1<<16)
+
+  size_t offset = 0;
+  cppquic::QuicFrame frame;
+  bool ok = cppquic::internal::DeserializeFrame(buf.data(), buf.size(), offset, frame);
+  EXPECT_FALSE(ok);
+}
+
 TEST(QuicPacketTest, SerializeDeserializeAckFrame) {
   cppquic::QuicPacket pkt;
   pkt.connection_id = cppquic::internal::GenerateConnectionId();

@@ -1182,6 +1182,9 @@ inline bool DeserializeFrame(const uint8_t *buf, size_t len, size_t &offset,
 
       if (f.largest_acknowledged < first_ack_range) return false;
 
+      constexpr size_t kMaxAckPackets = 1 << 16;
+      if (first_ack_range >= kMaxAckPackets || ack_range_count > kMaxAckPackets) return false;
+
       uint64_t current_packet = f.largest_acknowledged;
       for (uint64_t i = 0; i <= first_ack_range; ++i) {
         f.acknowledged_packets.push_back(current_packet - i);
@@ -1198,6 +1201,7 @@ inline bool DeserializeFrame(const uint8_t *buf, size_t len, size_t &offset,
         current_packet = current_packet - gap - 2;
 
         if (current_packet < length) return false;
+        if (f.acknowledged_packets.size() + length + 1 > kMaxAckPackets) return false;
         for (uint64_t j = 0; j <= length; ++j) {
           f.acknowledged_packets.push_back(current_packet - j);
         }
