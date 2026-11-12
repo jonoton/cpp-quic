@@ -990,10 +990,11 @@ inline void SerializeFrame(std::vector<uint8_t> &buf, const QuicFrame &frame) {
         } else if constexpr (std::is_same_v<T, AckFrame>) {
           WriteVarInt(buf, static_cast<uint64_t>(FrameType::ACK));
           WriteVarInt(buf, f.largest_acknowledged);
-          WriteVarInt(buf, f.ack_delay_us);
+          WriteVarInt(buf, f.ack_delay_us >> 3);
 
           std::vector<uint64_t> pkts = f.acknowledged_packets;
           std::sort(pkts.begin(), pkts.end(), std::greater<uint64_t>());
+          pkts.erase(std::unique(pkts.begin(), pkts.end()), pkts.end());
 
           uint64_t first_ack_range = 0;
           size_t idx = 1;
@@ -1172,7 +1173,9 @@ inline bool DeserializeFrame(const uint8_t *buf, size_t len, size_t &offset,
     case FrameType::ACK: {
       AckFrame f;
       if (!ReadVarInt(buf, len, offset, f.largest_acknowledged)) return false;
-      if (!ReadVarInt(buf, len, offset, f.ack_delay_us)) return false;
+      uint64_t raw_ack_delay = 0;
+      if (!ReadVarInt(buf, len, offset, raw_ack_delay)) return false;
+      f.ack_delay_us = raw_ack_delay << 3;
 
       uint64_t ack_range_count = 0;
       if (!ReadVarInt(buf, len, offset, ack_range_count)) return false;
@@ -3508,7 +3511,30 @@ class QuicConnection {
                             bool is_ack_eliciting = true) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (packet_type > 3) return;
+
+    bool is_retransmit_or_duplicate =
+        (packet_number <= largest_received_packet_[packet_type] &&
+         !received_packets_history_[packet_type].empty());
+
     received_packets_[packet_type].insert(packet_number);
+    received_packets_history_[packet_type].insert(packet_number);
+
+    constexpr size_t kMaxReceivedPacketsHistory = 1024;
+    while (received_packets_history_[packet_type].size() > kMaxReceivedPacketsHistory) {
+      received_packets_history_[packet_type].erase(
+          received_packets_history_[packet_type].begin());
+    }
+
+    if (is_retransmit_or_duplicate) {
+      // Re-populate received_packets_ with bounded history so the duplicate/retransmitted
+      // packet can be re-ACKed properly with valid ranges (RFC 9000 §13.2.1)
+      for (auto pn : received_packets_history_[packet_type]) {
+        if (pn <= largest_received_packet_[packet_type]) {
+          received_packets_[packet_type].insert(pn);
+        }
+      }
+    }
+
     if (packet_number >= largest_received_packet_[packet_type]) {
       largest_received_packet_[packet_type] = packet_number;
       largest_received_packet_time_[packet_type] =
@@ -4038,6 +4064,7 @@ class QuicConnection {
 
   // Received packet tracking for ACK generation per packet number space
   std::set<uint64_t> received_packets_[4];
+  std::set<uint64_t> received_packets_history_[4];
   uint64_t largest_received_packet_[4] = {0, 0, 0, 0};
   std::chrono::steady_clock::time_point largest_received_packet_time_[4] = {
       std::chrono::steady_clock::now(), std::chrono::steady_clock::now(),

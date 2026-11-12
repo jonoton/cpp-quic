@@ -867,6 +867,53 @@ TEST(QuicConnectionTest, RecordAndGenerateAck) {
   EXPECT_TRUE(ack2.acknowledged_packets.empty());
 }
 
+TEST(QuicConnectionTest, AckRetransmitHistoryWindow) {
+  auto local_id = cppquic::internal::GenerateConnectionId();
+  auto remote_id = cppquic::internal::GenerateConnectionId();
+  cppudpnet::PeerAddress peer{"127.0.0.1", 4433};
+
+  cppquic::QuicConnection conn(local_id, remote_id, peer, false);
+
+  conn.RecordReceivedPacket(1, 0, true);
+  conn.RecordReceivedPacket(2, 0, true);
+
+  auto ack1 = conn.GenerateAck(0);
+  EXPECT_EQ(ack1.acknowledged_packets.size(), 2u);
+  EXPECT_EQ(ack1.largest_acknowledged, 2u);
+
+  // Retransmission / duplicate packet 1 arrives: should re-ACK packet 1 with history
+  conn.RecordReceivedPacket(1, 0, true);
+  auto ack2 = conn.GenerateAck(0);
+  EXPECT_GE(ack2.acknowledged_packets.size(), 1u);
+  EXPECT_EQ(ack2.largest_acknowledged, 2u);
+  bool found_1 = false;
+  for (auto pn : ack2.acknowledged_packets) {
+    if (pn == 1u) found_1 = true;
+  }
+  EXPECT_TRUE(found_1);
+}
+
+TEST(QuicPacketTest, AckFrameWithDuplicatesSerializationAndDelayScaling) {
+  cppquic::QuicPacket pkt;
+  pkt.connection_id = cppquic::internal::GenerateConnectionId();
+  pkt.packet_number = 1;
+
+  cppquic::AckFrame ack;
+  ack.largest_acknowledged = 10;
+  ack.ack_delay_us = 8000; // 8000 us -> encoded as 1000 (>> 3)
+  ack.acknowledged_packets = {10, 10, 9, 8, 8, 5, 5};
+  pkt.frames.push_back(ack);
+
+  auto bytes = pkt.Serialize();
+
+  cppquic::QuicPacket decoded;
+  EXPECT_TRUE(cppquic::QuicPacket::Deserialize(bytes, decoded));
+  auto& decoded_ack = std::get<cppquic::AckFrame>(decoded.frames[0]);
+  EXPECT_EQ(decoded_ack.largest_acknowledged, 10u);
+  EXPECT_EQ(decoded_ack.ack_delay_us, 8000u);
+  EXPECT_EQ(decoded_ack.acknowledged_packets.size(), 4u); // 10, 9, 8, 5
+}
+
 TEST(QuicConnectionTest, AckImprovementsTest) {
   auto local_id = cppquic::internal::GenerateConnectionId();
   auto remote_id = cppquic::internal::GenerateConnectionId();
