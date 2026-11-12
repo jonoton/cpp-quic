@@ -2232,6 +2232,11 @@ class QuicStream {
 
     if (frame.offset + frame.data.size() <= recv_offset_) {
       // Already received and processed
+      if (frame.fin) {
+        fin_received_ = true;
+        fin_offset_ = frame.offset + frame.data.size();
+        FlushRecvBuffer();
+      }
       return true;
     }
 
@@ -2240,8 +2245,17 @@ class QuicStream {
       return false;
     }
 
+    // Handle overlapping fragment that starts before recv_offset_ (trim prefix)
+    uint64_t offset = frame.offset;
+    std::vector<uint8_t> data = frame.data;
+    if (offset < recv_offset_) {
+      size_t trim = static_cast<size_t>(recv_offset_ - offset);
+      data.erase(data.begin(), data.begin() + trim);
+      offset = recv_offset_;
+    }
+
     // Buffer the frame for ordered reassembly
-    recv_buffer_[frame.offset] = frame.data;
+    recv_buffer_[offset] = std::move(data);
     if (frame.fin) {
       fin_received_ = true;
       fin_offset_ = frame.offset + frame.data.size();
@@ -2355,13 +2369,21 @@ class QuicStream {
 
  private:
   void FlushRecvBuffer() {
-    while (true) {
-      auto it = recv_buffer_.find(recv_offset_);
-      if (it == recv_buffer_.end()) break;
+    while (!recv_buffer_.empty()) {
+      auto it = recv_buffer_.begin();
+      if (it->first > recv_offset_) {
+        break;  // Gap
+      }
+      if (it->first + it->second.size() <= recv_offset_) {
+        recv_buffer_.erase(it);
+        continue;
+      }
 
-      read_buffer_.insert(read_buffer_.end(), it->second.begin(),
+      size_t trim = static_cast<size_t>(recv_offset_ - it->first);
+      read_buffer_.insert(read_buffer_.end(),
+                          it->second.begin() + trim,
                           it->second.end());
-      recv_offset_ += it->second.size();
+      recv_offset_ += (it->second.size() - trim);
       recv_buffer_.erase(it);
     }
 
@@ -3540,23 +3562,34 @@ class QuicConnection {
 
     // --- CRYPTO stream reassembly (RFC 9000 §7.4) ---
     if (!in_data.empty()) {
-      // Store the incoming fragment under the expected ssl_level key
       auto &ooo = crypto_rx_ooo_[ssl_level];
-      ooo[frame_offset] = in_data;
-
-      // Deliver as many contiguous bytes as possible to the TLS layer.
-      // Always use SSL_quic_read_level() for SSL_provide_quic_data — it
-      // reflects the level LibreSSL currently expects, which may differ from
-      // the packet's ssl_level once the handshake progresses.
       auto &next = crypto_rx_next_offset_[ssl_level];
-      while (true) {
-        auto it = ooo.find(next);
-        if (it == ooo.end()) break;  // Gap – wait for missing fragment
 
-        const auto &frag = it->second;
+      if (frame_offset + in_data.size() > next) {
+        uint64_t offset = frame_offset;
+        std::vector<uint8_t> frag_data = in_data;
+        if (offset < next) {
+          size_t trim = static_cast<size_t>(next - offset);
+          frag_data.erase(frag_data.begin(), frag_data.begin() + trim);
+          offset = next;
+        }
+        ooo[offset] = std::move(frag_data);
+      }
+
+      while (!ooo.empty()) {
+        auto it = ooo.begin();
+        if (it->first > next) break;  // Gap – wait for missing fragment
+        if (it->first + it->second.size() <= next) {
+          ooo.erase(it);
+          continue;
+        }
+
+        size_t trim = static_cast<size_t>(next - it->first);
+        const uint8_t *data_ptr = it->second.data() + trim;
+        size_t data_len = it->second.size() - trim;
         int prov_ret = SSL_provide_quic_data(
             crypto_ctx_->ssl, static_cast<ssl_encryption_level_t>(ssl_level),
-            frag.data(), frag.size());
+            data_ptr, data_len);
         if (prov_ret <= 0) {
           char err_buf[256];
           ERR_error_string_n(ERR_get_error(), err_buf, sizeof(err_buf));
@@ -3565,7 +3598,7 @@ class QuicConnection {
               std::string("SSL_provide_quic_data failed: ") + err_buf);
           break;  // Stop feeding if rejected
         }
-        next += frag.size();
+        next += data_len;
         ooo.erase(it);
       }
     }

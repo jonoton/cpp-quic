@@ -2985,3 +2985,56 @@ TEST(QuicConnectionTest, TransportParametersParsingAndHonoring) {
     client_conn.AllocateStreamId(true);
   }
 }
+
+
+TEST(QuicStreamTest, OverlappingFragmentsReassembly) {
+  cppquic::QuicStream stream(0, 65536);
+
+  // 1. Initial fragment: offset 0, len 5 ("HELLO")
+  cppquic::StreamFrame f1;
+  f1.stream_id = 0;
+  f1.offset = 0;
+  f1.data = {'H', 'E', 'L', 'L', 'O'};
+  EXPECT_TRUE(stream.OnStreamFrame(f1));
+  EXPECT_EQ(stream.GetRecvOffset(), 5u);
+
+  // 2. Overlapping fragment starting before recv_offset: offset 3, len 7 ("LO! ABC")
+  // Should trim first 2 bytes ('L', 'O') and append "! ABC"
+  cppquic::StreamFrame f2;
+  f2.stream_id = 0;
+  f2.offset = 3;
+  f2.data = {'L', 'O', '!', ' ', 'A', 'B', 'C'};
+  EXPECT_TRUE(stream.OnStreamFrame(f2));
+  EXPECT_EQ(stream.GetRecvOffset(), 10u);
+
+  auto data = stream.Read(0);
+  std::string s(data.begin(), data.end());
+  EXPECT_EQ(s, "HELLO! ABC");
+}
+
+TEST(QuicStreamTest, OutOfOrderOverlappingFragments) {
+  cppquic::QuicStream stream(0, 65536);
+
+  // 1. Out-of-order fragment arrives first: offset 6, len 5 ("WORLD")
+  cppquic::StreamFrame f2;
+  f2.stream_id = 0;
+  f2.offset = 6;
+  f2.data = {'W', 'O', 'R', 'L', 'D'};
+  f2.fin = true;
+  EXPECT_TRUE(stream.OnStreamFrame(f2));
+  EXPECT_EQ(stream.GetRecvOffset(), 0u);
+
+  // 2. First fragment arrives overlapping: offset 0, len 8 ("HELLO WO")
+  cppquic::StreamFrame f1;
+  f1.stream_id = 0;
+  f1.offset = 0;
+  f1.data = {'H', 'E', 'L', 'L', 'O', ' ', 'W', 'O'};
+  EXPECT_TRUE(stream.OnStreamFrame(f1));
+  // Stream should reassemble both without stall
+  EXPECT_EQ(stream.GetRecvOffset(), 11u);
+  EXPECT_TRUE(stream.IsFinished());
+
+  auto data = stream.Read(0);
+  std::string s(data.begin(), data.end());
+  EXPECT_EQ(s, "HELLO WORLD");
+}
