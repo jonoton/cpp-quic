@@ -625,6 +625,25 @@ struct ConnectionIdHash {
 
 namespace internal {
 
+// Reconstruct full packet number from truncated packet number (RFC 9000 Appendix A)
+inline uint64_t DecodePacketNumber(uint64_t largest_pn, uint64_t truncated_pn,
+                                   size_t pn_nbits) {
+  uint64_t expected_pn = largest_pn + 1;
+  uint64_t pn_win = UINT64_C(1) << pn_nbits;
+  uint64_t pn_hwin = pn_win / 2;
+  uint64_t pn_mask = pn_win - 1;
+  uint64_t candidate_pn = (expected_pn & ~pn_mask) | truncated_pn;
+
+  if (candidate_pn + pn_hwin <= expected_pn &&
+      candidate_pn < (UINT64_C(1) << 62) - pn_win) {
+    return candidate_pn + pn_win;
+  }
+  if (candidate_pn > expected_pn + pn_hwin && candidate_pn >= pn_win) {
+    return candidate_pn - pn_win;
+  }
+  return candidate_pn;
+}
+
 inline ConnectionId GenerateConnectionId() {
   static std::mutex mtx;
   static std::random_device rd;
@@ -1669,7 +1688,8 @@ struct QuicPacket {
                           const std::vector<uint8_t> *key = nullptr,
                           const std::vector<uint8_t> *iv = nullptr,
                           const std::vector<uint8_t> *hp = nullptr,
-                          uint8_t expected_conn_id_len = 8) {
+                          uint8_t expected_conn_id_len = 8,
+                          uint64_t largest_pn = 0) {
     if (data.empty()) return false;
     const uint8_t *buf = data.data();
     size_t len = data.size();
@@ -1780,7 +1800,7 @@ struct QuicPacket {
       for (size_t i = 0; i < pn_len; ++i) {
         pkt_num = (pkt_num << 8) | dec_buf[offset++];
       }
-      out.packet_number = pkt_num;
+      out.packet_number = internal::DecodePacketNumber(largest_pn, pkt_num, pn_len * 8);
 
       size_t payload_len = static_cast<size_t>(packet_len - pn_len);
       if (offset + payload_len > len) return false;
@@ -1834,7 +1854,7 @@ struct QuicPacket {
       for (size_t i = 0; i < pn_len; ++i) {
         pkt_num = (pkt_num << 8) | dec_buf[offset++];
       }
-      out.packet_number = pkt_num;
+      out.packet_number = internal::DecodePacketNumber(largest_pn, pkt_num, pn_len * 8);
 
       if (offset > len) return false;
       std::vector<uint8_t> payload_buf(dec_buf + offset, dec_buf + len);
@@ -3289,8 +3309,9 @@ class QuicConnection {
       }
     }
     uint8_t expected_len = local_connection_id_.length;
+    uint64_t largest_pn = largest_received_packet_[packet_type];
     bool res = QuicPacket::Deserialize(data, out, read_key, read_iv, read_hp,
-                                       expected_len);
+                                       expected_len, largest_pn);
     if (!res) {
       internal::Log(
           LogSeverity::Warn, "QuicServer",

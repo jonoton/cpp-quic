@@ -550,6 +550,25 @@ TEST(QuicPacketTest, DeserializeInvalidData) {
   EXPECT_FALSE(cppquic::QuicPacket::Deserialize(garbage, pkt));
 }
 
+TEST(QuicPacketTest, DecodePacketNumberRfc9000AppendixA) {
+  // RFC 9000 Appendix A test cases
+  uint64_t largest_pn = 0xa82f30ea;
+
+  // 16-bit truncated PN: 0x9b32 -> expected 0xa82f9b32
+  uint64_t decoded1 = cppquic::internal::DecodePacketNumber(largest_pn, 0x9b32, 16);
+  EXPECT_EQ(decoded1, 0xa82f9b32ULL);
+
+  // Rollover across 16-bit boundary
+  uint64_t rollover_largest = 0xa82ffff0;
+  uint64_t decoded2 = cppquic::internal::DecodePacketNumber(rollover_largest, 0x0005, 16);
+  EXPECT_EQ(decoded2, 0xa8300005ULL);
+
+  // Rollback across 16-bit boundary (out-of-order delayed packet)
+  uint64_t rollback_largest = 0xa8300005;
+  uint64_t decoded3 = cppquic::internal::DecodePacketNumber(rollback_largest, 0xfff0, 16);
+  EXPECT_EQ(decoded3, 0xa82ffff0ULL);
+}
+
 TEST(QuicPacketTest, DeserializeEmptyData) {
   std::vector<uint8_t> empty;
   cppquic::QuicPacket pkt;
