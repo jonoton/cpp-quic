@@ -3068,3 +3068,47 @@ TEST(ExceptionSafetyTest, ThrowingStreamDataHandlerDoesNotCrash) {
   client.Stop();
   server.Stop();
 }
+
+
+TEST(ConnectionIdTest, VariableLengthNewConnectionIdFrame) {
+  cppquic::QuicPacket pkt;
+  pkt.connection_id = cppquic::internal::GenerateConnectionId();
+  pkt.packet_number = 1;
+
+  cppquic::NewConnectionIdFrame frame;
+  frame.sequence_number = 1;
+  frame.retire_prior_to = 0;
+  frame.connection_id.length = 12;
+  std::memset(frame.connection_id.data, 0x55, 12);
+  frame.stateless_reset_token = std::vector<uint8_t>(16, 0xEE);
+  pkt.frames.push_back(frame);
+
+  auto bytes = pkt.Serialize();
+
+  cppquic::QuicPacket decoded;
+  EXPECT_TRUE(cppquic::QuicPacket::Deserialize(bytes, decoded));
+  ASSERT_EQ(decoded.frames.size(), 1u);
+  EXPECT_TRUE(std::holds_alternative<cppquic::NewConnectionIdFrame>(decoded.frames[0]));
+  const auto &df = std::get<cppquic::NewConnectionIdFrame>(decoded.frames[0]);
+  EXPECT_EQ(df.connection_id.length, 12u);
+  EXPECT_EQ(df.connection_id, frame.connection_id);
+}
+
+TEST(ConnectionIdTest, PeekConnectionIdConfigurableLength) {
+  // Short header packet with 12-byte DCID
+  std::vector<uint8_t> short_pkt;
+  short_pkt.push_back(0x40); // Short header (first byte with bit 7 unset)
+  for (uint8_t i = 1; i <= 12; ++i) {
+    short_pkt.push_back(i);
+  }
+  // Packet number & payload dummy
+  short_pkt.push_back(0x01);
+  short_pkt.push_back(0x02);
+
+  cppquic::ConnectionId peeked;
+  EXPECT_TRUE(cppquic::QuicPacket::PeekConnectionId(short_pkt, peeked, 12));
+  EXPECT_EQ(peeked.length, 12u);
+  for (uint8_t i = 0; i < 12; ++i) {
+    EXPECT_EQ(peeked.data[i], i + 1);
+  }
+}

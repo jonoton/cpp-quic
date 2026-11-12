@@ -644,17 +644,21 @@ inline uint64_t DecodePacketNumber(uint64_t largest_pn, uint64_t truncated_pn,
   return candidate_pn;
 }
 
-inline ConnectionId GenerateConnectionId() {
+inline ConnectionId GenerateConnectionId(uint8_t length = 8) {
   static std::mutex mtx;
   static std::random_device rd;
   static std::mt19937_64 gen(rd());
   std::lock_guard<std::mutex> lock(mtx);
   ConnectionId id;
-  uint64_t val = gen();
-  while (val == 0) {
-    val = gen();
+  id.length = (length >= 1 && length <= 20) ? length : 8;
+  for (size_t i = 0; i < id.length; i += 8) {
+    uint64_t val = gen();
+    while (val == 0) {
+      val = gen();
+    }
+    size_t chunk = std::min<size_t>(8, id.length - i);
+    std::memcpy(id.data + i, &val, chunk);
   }
-  std::memcpy(id.data, &val, 8);
   return id;
 }
 
@@ -1102,7 +1106,7 @@ inline void SerializeFrame(std::vector<uint8_t> &buf, const QuicFrame &frame) {
           WriteVarInt(buf, static_cast<uint64_t>(FrameType::NEW_CONNECTION_ID));
           WriteVarInt(buf, f.sequence_number);
           WriteVarInt(buf, f.retire_prior_to);
-          WriteUint8(buf, 8);  // Connection ID Length (fixed to 8)
+          WriteUint8(buf, f.connection_id.length);  // Real Connection ID Length
           f.connection_id.Serialize(buf);
           std::vector<uint8_t> reset_token = f.stateless_reset_token;
           reset_token.resize(16, 0);  // Ensure exactly 16 bytes
@@ -1707,7 +1711,8 @@ struct QuicPacket {
    * @brief Peeks the Connection ID from the packet data without decrypting.
    */
   static bool PeekConnectionId(const std::vector<uint8_t> &data,
-                               ConnectionId &out) {
+                               ConnectionId &out,
+                               uint8_t short_header_dcid_len = 8) {
     if (data.empty()) return false;
     uint8_t first = data[0];
     size_t offset = 0;
@@ -1722,10 +1727,10 @@ struct QuicPacket {
                                        dest_len);
     } else {
       // Short Header
-      if (data.size() < 9) return false;
+      if (data.size() < 1 + short_header_dcid_len) return false;
       offset = 1;
       return ConnectionId::Deserialize(data.data(), data.size(), offset, out,
-                                       8);
+                                       short_header_dcid_len);
     }
   }
 
@@ -4917,6 +4922,11 @@ class QuicServer {
    */
   uint16_t GetLocalPort() const { return listener_.GetLocalPort(); }
 
+  void SetLocalCidLength(uint8_t len) {
+    local_cid_len_ = (len >= 1 && len <= 20) ? len : 8;
+  }
+  uint8_t GetLocalCidLength() const { return local_cid_len_; }
+
   /**
    * @brief Returns the event broker for subscribing to connection/stream
    * events.
@@ -5078,7 +5088,7 @@ class QuicServer {
           }
         }
       } else {
-        if (QuicPacket::PeekConnectionId(data, conn_id)) {
+        if (QuicPacket::PeekConnectionId(data, conn_id, local_cid_len_)) {
           for (auto &[id, c] : connections_) {
             if (c->GetLocalConnectionId() == conn_id ||
                 c->GetRemoteConnectionId() == conn_id) {
@@ -5107,7 +5117,7 @@ class QuicServer {
       return;
     }
     if (!is_short && conn_id.IsZero() &&
-        !QuicPacket::PeekConnectionId(data, conn_id)) {
+        !QuicPacket::PeekConnectionId(data, conn_id, local_cid_len_)) {
       return;
     }
 
@@ -5346,7 +5356,7 @@ class QuicServer {
   std::shared_ptr<QuicConnection> HandleClientHello(
       const cppudpnet::PeerAddress &peer, const ConnectionId &dest_id,
       const ConnectionId &src_id, const CryptoFrame &cf) {
-    auto local_id = internal::GenerateConnectionId();
+    auto local_id = internal::GenerateConnectionId(local_cid_len_);
     auto remote_id = src_id;
 
     // RFC 9001 §5.2: initial keys must be derived from the client's original
@@ -5558,6 +5568,7 @@ class QuicServer {
   SSL_CTX *ssl_ctx_ = nullptr;
   std::vector<std::string> alpn_protos_ = {"h3"};
   std::vector<uint8_t> alpn_wire_;
+  uint8_t local_cid_len_ = 8;
   cppudpnet::UdpListener listener_;
   cpppubsub::PubSub event_broker_;
 
@@ -6060,6 +6071,11 @@ class QuicClient {
    */
   uint16_t GetLocalPort() const { return sender_.GetLocalPort(); }
 
+  void SetLocalCidLength(uint8_t len) {
+    local_cid_len_ = (len >= 1 && len <= 20) ? len : 8;
+  }
+  uint8_t GetLocalCidLength() const { return local_cid_len_; }
+
   /**
    * @brief Sets the receive buffer size.
    */
@@ -6085,7 +6101,7 @@ class QuicClient {
         return;
       }
     } else {
-      if (!QuicPacket::PeekConnectionId(data, conn_id)) {
+      if (!QuicPacket::PeekConnectionId(data, conn_id, local_cid_len_)) {
         return;
       }
     }
@@ -6444,6 +6460,7 @@ class QuicClient {
 
   SSL_CTX *ssl_ctx_ = nullptr;
   std::vector<std::string> alpn_protos_ = {"h3"};
+  uint8_t local_cid_len_ = 8;
   cppudpnet::UdpSender sender_;
 
   std::atomic<bool> running_{false};
