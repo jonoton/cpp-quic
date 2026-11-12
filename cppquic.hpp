@@ -5860,17 +5860,23 @@ class QuicClient {
 
     event_worker_.Stop();
 
+    std::shared_ptr<QuicConnection> conn;
+    {
+      std::lock_guard<std::mutex> lock(connection_mtx_);
+      conn = std::move(connection_);
+      connection_.reset();
+    }
+
     // Send close to connection if active
-    if (connection_ && connection_->GetState() == ConnectionState::Connected) {
+    if (conn && conn->GetState() == ConnectionState::Connected) {
       auto close_pkt =
-          connection_->CreateClosePacket(0, "Client shutting down");
-      auto bytes = connection_->SerializePacket(close_pkt);
+          conn->CreateClosePacket(0, "Client shutting down");
+      auto bytes = conn->SerializePacket(close_pkt);
       sender_.Send(server_address_, bytes);
-      connection_->SetState(ConnectionState::Closed);
+      conn->SetState(ConnectionState::Closed);
     }
 
     sender_.Stop();
-    connection_.reset();
     internal::Log(LogSeverity::Info, "QuicClient", "Stopped");
   }
 
@@ -5903,16 +5909,20 @@ class QuicClient {
     auto remote_id = internal::GenerateConnectionId();  // Generate randomly for
                                                         // Initial keys!
 
-    connection_ = std::make_shared<QuicConnection>(
+    auto new_conn = std::make_shared<QuicConnection>(
         local_id, remote_id, server_address_, false, ssl_ctx_, ConnectionId{},
         alpn_protos_, profile_);
-    connection_->SetAutoFlowControl(auto_flow_control_);
-    connection_->SetState(ConnectionState::Handshaking);
+    new_conn->SetAutoFlowControl(auto_flow_control_);
+    new_conn->SetState(ConnectionState::Handshaking);
+    {
+      std::lock_guard<std::mutex> lock(connection_mtx_);
+      connection_ = new_conn;
+    }
 
-    auto pkts = connection_->ProcessCrypto(0, {}, 0);
+    auto pkts = new_conn->ProcessCrypto(0, {}, 0);
     for (const auto &pkt : pkts) {
-      auto bytes = connection_->SerializePacket(pkt);
-      connection_->AddBytesSent(bytes.size());
+      auto bytes = new_conn->SerializePacket(pkt);
+      new_conn->AddBytesSent(bytes.size());
       sender_.Send(host, port, bytes);
     }
 
@@ -5932,7 +5942,7 @@ class QuicClient {
 
     auto start = std::chrono::steady_clock::now();
     while (!completed &&
-           connection_->GetState() == ConnectionState::Handshaking) {
+           new_conn->GetState() == ConnectionState::Handshaking) {
       auto elapsed = std::chrono::steady_clock::now() - start;
       auto rem = std::chrono::milliseconds(timeout_ms) -
                  std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
@@ -5940,10 +5950,10 @@ class QuicClient {
       selector.WaitFor(rem);
     }
 
-    if (!completed || connection_->GetState() != ConnectionState::Connected) {
-      if (connection_->GetState() == ConnectionState::Handshaking) {
+    if (!completed || new_conn->GetState() != ConnectionState::Connected) {
+      if (new_conn->GetState() == ConnectionState::Handshaking) {
         internal::Log(LogSeverity::Error, "QuicClient", "Handshake timed out");
-        connection_->SetState(ConnectionState::Closed);
+        new_conn->SetState(ConnectionState::Closed);
       }
       return false;
     }
@@ -5955,15 +5965,16 @@ class QuicClient {
    * @brief Disconnects from the server.
    */
   void Disconnect() {
-    if (!connection_ || connection_->GetState() != ConnectionState::Connected) {
+    auto conn = GetConnection();
+    if (!conn || conn->GetState() != ConnectionState::Connected) {
       return;
     }
 
-    auto close_pkt = connection_->CreateClosePacket(0, "Client disconnect");
-    auto bytes = connection_->SerializePacket(close_pkt);
-    connection_->AddBytesSent(bytes.size());
+    auto close_pkt = conn->CreateClosePacket(0, "Client disconnect");
+    auto bytes = conn->SerializePacket(close_pkt);
+    conn->AddBytesSent(bytes.size());
     sender_.Send(server_address_, bytes);
-    connection_->SetState(ConnectionState::Closed);
+    conn->SetState(ConnectionState::Closed);
 
     internal::Log(LogSeverity::Info, "QuicClient", "Disconnected");
   }
@@ -5972,19 +5983,21 @@ class QuicClient {
    * @brief Gets or creates a stream on the current connection.
    */
   std::shared_ptr<QuicStream> GetOrCreateStream(uint64_t stream_id) {
-    if (!connection_) return nullptr;
-    return connection_->GetOrCreateStream(stream_id);
+    auto conn = GetConnection();
+    if (!conn) return nullptr;
+    return conn->GetOrCreateStream(stream_id);
   }
 
   /**
    * @brief Allocates a new stream ID.
    */
   uint64_t OpenStream(bool bidirectional = true) {
-    if (!connection_) {
+    auto conn = GetConnection();
+    if (!conn) {
       throw std::runtime_error("Not connected");
     }
-    uint64_t id = connection_->AllocateStreamId(bidirectional);
-    connection_->GetOrCreateStream(id);
+    uint64_t id = conn->AllocateStreamId(bidirectional);
+    conn->GetOrCreateStream(id);
     return id;
   }
 
@@ -5993,8 +6006,9 @@ class QuicClient {
    */
   void SetCongestionControlAlgorithm(CongestionControlAlgorithm algorithm) {
     cc_algorithm_ = algorithm;
-    if (connection_) {
-      connection_->SetCongestionControlAlgorithm(algorithm);
+    auto conn = GetConnection();
+    if (conn) {
+      conn->SetCongestionControlAlgorithm(algorithm);
     }
   }
 
@@ -6004,8 +6018,9 @@ class QuicClient {
    */
   void SetAutoFlowControl(bool enable) {
     auto_flow_control_ = enable;
-    if (connection_) {
-      connection_->SetAutoFlowControl(enable);
+    auto conn = GetConnection();
+    if (conn) {
+      conn->SetAutoFlowControl(enable);
     }
   }
 
@@ -6013,23 +6028,24 @@ class QuicClient {
    * @brief Sends all packets currently queued in the connection.
    */
   void SendPendingPackets() {
-    if (!connection_) return;
+    auto conn = GetConnection();
+    if (!conn) return;
     size_t burst_count = 0;
     std::vector<QuicFrame> frames;
-    while (connection_->PopPendingPacketIfSendable(1200, frames)) {
+    while (conn->PopPendingPacketIfSendable(1200, frames)) {
       uint8_t pkt_type = 0;
-      auto pkt = connection_->CreatePacket(std::move(frames), pkt_type);
-      auto bytes = connection_->SerializePacket(pkt);
-      connection_->AddBytesSent(bytes.size());
+      auto pkt = conn->CreatePacket(std::move(frames), pkt_type);
+      auto bytes = conn->SerializePacket(pkt);
+      conn->AddBytesSent(bytes.size());
 
       cppudpnet::PeerAddress dest = server_address_;
-      if (!connection_->IsPathValidated() &&
-          connection_->IsChallengePending()) {
-        dest = connection_->GetCandidatePeer();
+      if (!conn->IsPathValidated() &&
+          conn->IsChallengePending()) {
+        dest = conn->GetCandidatePeer();
       }
       sender_.Send(dest, bytes);
       burst_count++;
-      const auto &profile = connection_->GetProfile();
+      const auto &profile = conn->GetProfile();
       if (profile.pacing_burst_packets > 0 && profile.pacing_delay_us > 0 &&
           burst_count % profile.pacing_burst_packets == 0) {
         PreciseSleep(std::chrono::microseconds(profile.pacing_delay_us));
@@ -6045,15 +6061,16 @@ class QuicClient {
    */
   void SendOnStream(uint64_t stream_id, const std::vector<uint8_t> &data,
                     bool fin = false) {
-    if (!connection_ ||
-        (connection_->GetState() != ConnectionState::Connected &&
-         connection_->GetState() != ConnectionState::Handshaking)) {
+    auto conn = GetConnection();
+    if (!conn ||
+        (conn->GetState() != ConnectionState::Connected &&
+         conn->GetState() != ConnectionState::Handshaking)) {
       return;
     }
 
-    auto stream = connection_->GetOrCreateStream(stream_id);
+    auto stream = conn->GetOrCreateStream(stream_id);
     stream->AppendWriteData(data, fin);
-    connection_->GenerateStreamPackets();
+    conn->GenerateStreamPackets();
     SendPendingPackets();
   }
 
@@ -6075,8 +6092,9 @@ class QuicClient {
    * should wait for a MaxStreamData update before queuing more data.
    */
   bool CanSendOnStream(uint64_t stream_id, size_t bytes) const {
-    if (!connection_) return false;
-    auto stream = connection_->GetStream(stream_id);
+    auto conn = GetConnection();
+    if (!conn) return false;
+    auto stream = conn->GetStream(stream_id);
     if (!stream) return false;
 
     // Check stream-level flow control
@@ -6085,8 +6103,8 @@ class QuicClient {
     }
 
     // Check connection-level flow control
-    if (connection_->GetTotalStreamBytesSent() + bytes >
-        connection_->GetMaxSendData()) {
+    if (conn->GetTotalStreamBytesSent() + bytes >
+        conn->GetMaxSendData()) {
       return false;
     }
 
@@ -6096,22 +6114,27 @@ class QuicClient {
   /**
    * @brief Returns the current connection, or nullptr.
    */
-  std::shared_ptr<QuicConnection> GetConnection() const { return connection_; }
+  std::shared_ptr<QuicConnection> GetConnection() const {
+    std::lock_guard<std::mutex> lock(connection_mtx_);
+    return connection_;
+  }
 
   /**
    * @brief Returns connection state.
    */
   ConnectionState GetConnectionState() const {
-    if (!connection_) return ConnectionState::Closed;
-    return connection_->GetState();
+    auto conn = GetConnection();
+    if (!conn) return ConnectionState::Closed;
+    return conn->GetState();
   }
 
   /**
    * @brief Returns statistics for the current connection.
    */
   QuicStats GetStats() const {
-    if (!connection_) return {};
-    return connection_->GetStats();
+    auto conn = GetConnection();
+    if (!conn) return {};
+    return conn->GetStats();
   }
 
   /**
@@ -6138,10 +6161,11 @@ class QuicClient {
   void HandleIncomingPacket(
       const cppudpnet::PeerAddress &peer,
       const std::vector<std::vector<uint8_t>>::value_type &data) {
+    auto conn = GetConnection();
     ConnectionId conn_id;
     bool is_short = !data.empty() && !(data[0] & 0x80);
-    if (is_short && connection_) {
-      uint8_t len = connection_->GetLocalConnectionId().length;
+    if (is_short && conn) {
+      uint8_t len = conn->GetLocalConnectionId().length;
       if (data.size() >= 1 + len) {
         conn_id.length = len;
         std::memcpy(conn_id.data, data.data() + 1, len);
@@ -6155,20 +6179,20 @@ class QuicClient {
     }
 
     QuicPacket pkt;
-    if (connection_) {
+    if (conn) {
       bool was_buffered = false;
-      if (!connection_->DeserializePacket(data, pkt, was_buffered)) {
+      if (!conn->DeserializePacket(data, pkt, was_buffered)) {
         if (was_buffered) return;  // Suppress warning, wait for replay
         if (data.size() >= 21) {
           uint8_t expected_token[16];
           internal::DeriveStatelessResetToken(
-              connection_->GetRemoteConnectionId(), expected_token);
+              conn->GetRemoteConnectionId(), expected_token);
           if (std::memcmp(data.data() + data.size() - 16, expected_token, 16) ==
               0) {
             internal::Log(
                 LogSeverity::Info, "QuicClient",
                 "Stateless Reset received from server! Closing connection.");
-            connection_->SetState(ConnectionState::Closed);
+            conn->SetState(ConnectionState::Closed);
             return;
           }
         }
@@ -6176,7 +6200,7 @@ class QuicClient {
                       "Failed to deserialize packet from server");
         return;
       }
-      connection_->RecordReceivedPacket(pkt.packet_number, pkt.packet_type,
+      conn->RecordReceivedPacket(pkt.packet_number, pkt.packet_type,
                                         pkt.IsAckEliciting());
     } else {
       // Derive Initial keys to decrypt Server Initial packet
@@ -6196,67 +6220,67 @@ class QuicClient {
                       "Failed to deserialize Initial packet from server");
         return;
       }
-      if (connection_) {
-        connection_->RecordReceivedPacket(pkt.packet_number, pkt.packet_type,
+      if (conn) {
+        conn->RecordReceivedPacket(pkt.packet_number, pkt.packet_type,
                                           pkt.IsAckEliciting());
       }
     }
 
     for (const auto &frame : pkt.frames) {
       std::visit(
-          [this, &pkt, &peer](auto &&f) {
+          [this, conn, &pkt, &peer](auto &&f) {
             using T = std::decay_t<decltype(f)>;
 
             if constexpr (std::is_same_v<T, CryptoFrame>) {
-              if (connection_) {
+              if (conn) {
                 // Server source connection ID is updated in the connection only
                 // during handshake
-                if (connection_->GetState() == ConnectionState::Handshaking &&
+                if (conn->GetState() == ConnectionState::Handshaking &&
                     !pkt.source_connection_id.IsZero()) {
-                  connection_->SetRemoteConnectionId(pkt.source_connection_id);
+                  conn->SetRemoteConnectionId(pkt.source_connection_id);
                 }
 
-                auto pkts = connection_->ProcessCrypto(
+                auto pkts = conn->ProcessCrypto(
                     f.offset, f.data,
                     pkt.packet_type == 2 ? 2 : (pkt.packet_type == 0 ? 3 : 0));
                 for (const auto &pkt_out : pkts) {
-                  auto bytes = connection_->SerializePacket(pkt_out);
-                  connection_->AddBytesSent(bytes.size());
+                  auto bytes = conn->SerializePacket(pkt_out);
+                  conn->AddBytesSent(bytes.size());
                   sender_.Send(server_address_, bytes);
                 }
 
-                auto crypto_ctx = connection_->GetCryptoContext();
+                auto crypto_ctx = conn->GetCryptoContext();
                 if (crypto_ctx && crypto_ctx->handshake_complete &&
-                    connection_->GetState() == ConnectionState::Handshaking) {
-                  connection_->SetState(ConnectionState::Connected);
+                    conn->GetState() == ConnectionState::Handshaking) {
+                  conn->SetState(ConnectionState::Connected);
                   internal::Log(LogSeverity::Info, "QuicClient",
                                 "Handshake complete. Connected to server");
 
                   QuicConnectionEvent ev;
-                  ev.connection = connection_;
+                  ev.connection = conn;
                   ev.state = ConnectionState::Connected;
                   broker_.Publish("connection_events", ev);
 
                   // Drain and replay any buffered raw 1-RTT packets now that
                   // 1-RTT keys are ready
-                  auto pending = connection_->DrainPending1RawPackets();
+                  auto pending = conn->DrainPending1RawPackets();
                   for (const auto &raw_pkt : pending) {
                     HandleIncomingPacket(peer, raw_pkt);
                   }
                 }
               }
             } else if constexpr (std::is_same_v<T, StreamFrame>) {
-              if (connection_) {
-                connection_->Touch();
-                connection_->AddBytesReceived(f.data.size());
+              if (conn) {
+                conn->Touch();
+                conn->AddBytesReceived(f.data.size());
 
                 bool is_client_init = IsClientInitiated(f.stream_id);
-                bool peer_initiated = connection_->IsServer() ? is_client_init : !is_client_init;
+                bool peer_initiated = conn->IsServer() ? is_client_init : !is_client_init;
                 if (!peer_initiated && !IsBidirectional(f.stream_id)) {
                   return;
                 }
 
-                auto stream = connection_->GetOrCreateStream(f.stream_id);
+                auto stream = conn->GetOrCreateStream(f.stream_id);
                 if (!stream) {
                   return;
                 }
@@ -6268,7 +6292,7 @@ class QuicClient {
                 uint64_t stream_max = stream->GetMaxObservedOffset();
                 if (frame_end > stream_max) {
                   uint64_t delta = frame_end - stream_max;
-                  if (!connection_->CheckAndAddStreamBytesReceived(delta)) {
+                  if (!conn->CheckAndAddStreamBytesReceived(delta)) {
                     internal::Log(LogSeverity::Error, "QuicClient",
                                   "Connection-level flow control limit exceeded");
                     return;
@@ -6284,23 +6308,23 @@ class QuicClient {
                 std::vector<uint8_t> data;
                 bool is_finished = false;
                 if (ok && (stream_data_handler_ ||
-                           connection_->IsAutoFlowControlEnabled())) {
+                           conn->IsAutoFlowControlEnabled())) {
                   data = stream->Read(0);
                   is_finished = stream->IsFinished();
                 }
 
                 if (ok && (!data.empty() || is_finished)) {
                   QuicStreamDataEvent ev;
-                  ev.connection = connection_;
+                  ev.connection = conn;
                   ev.stream_id = f.stream_id;
                   ev.data = data;
                   ev.fin = is_finished;
                   broker_.Publish("stream_data_events", ev);
 
-                  if (ok && connection_->IsAutoFlowControlEnabled()) {
+                  if (ok && conn->IsAutoFlowControlEnabled()) {
                     if (!data.empty() || is_finished) {
                       if (!data.empty()) {
-                        connection_->AddBytesRead(data.size());
+                        conn->AddBytesRead(data.size());
                       }
                       if (stream->ShouldSendMaxStreamData() || is_finished) {
                         stream->UpdateLastSentMaxRecvOffset();
@@ -6309,15 +6333,15 @@ class QuicClient {
                         max_stream.max_stream_data = stream->GetMaxRecvOffset();
 
                         MaxDataFrame max_data;
-                        max_data.max_data = connection_->GetMaxRecvData();
+                        max_data.max_data = conn->GetMaxRecvData();
 
                         std::vector<QuicFrame> frames;
                         frames.push_back(std::move(max_stream));
                         frames.push_back(std::move(max_data));
                         auto pkt_out =
-                            connection_->CreatePacket(std::move(frames));
-                        auto bytes = connection_->SerializePacket(pkt_out);
-                        connection_->AddBytesSent(bytes.size());
+                            conn->CreatePacket(std::move(frames));
+                        auto bytes = conn->SerializePacket(pkt_out);
+                        conn->AddBytesSent(bytes.size());
                         sender_.Send(server_address_, bytes);
                       }
                     }
@@ -6325,10 +6349,10 @@ class QuicClient {
                 }
               }
             } else if constexpr (std::is_same_v<T, AckFrame>) {
-              if (connection_) {
-                connection_->Touch();
-                connection_->ProcessAck(f);
-                connection_->GenerateStreamPackets();
+              if (conn) {
+                conn->Touch();
+                conn->ProcessAck(f);
+                conn->GenerateStreamPackets();
                 SendPendingPackets();
                 if (flow_control_handler_) {
                   try {
@@ -6343,66 +6367,66 @@ class QuicClient {
                 }
               }
             } else if constexpr (std::is_same_v<T, PingFrame>) {
-              if (connection_) {
-                connection_->Touch();
+              if (conn) {
+                conn->Touch();
                 SendAck(pkt.packet_type);
               }
             } else if constexpr (std::is_same_v<T, ConnectionCloseFrame>) {
-              if (connection_) {
-                connection_->SetState(ConnectionState::Closed);
+              if (conn) {
+                conn->SetState(ConnectionState::Closed);
                 internal::Log(LogSeverity::Info, "QuicClient",
                               "Connection closed by server");
               }
             } else if constexpr (std::is_same_v<T, ResetStreamFrame>) {
-              if (connection_) {
-                auto stream = connection_->GetStream(f.stream_id);
+              if (conn) {
+                auto stream = conn->GetStream(f.stream_id);
                 if (stream) {
                   stream->Reset(f.error_code);
                 }
               }
             } else if constexpr (std::is_same_v<T, PathChallengeFrame>) {
-              if (connection_) {
-                connection_->Touch();
+              if (conn) {
+                conn->Touch();
                 PathResponseFrame resp;
                 std::memcpy(resp.data, f.data, 8);
-                auto pkt_out = connection_->CreatePacket({resp});
-                auto bytes = connection_->SerializePacket(pkt_out);
-                connection_->AddBytesSent(bytes.size());
+                auto pkt_out = conn->CreatePacket({resp});
+                auto bytes = conn->SerializePacket(pkt_out);
+                conn->AddBytesSent(bytes.size());
                 sender_.Send(peer, bytes);
               }
             } else if constexpr (std::is_same_v<T, PathResponseFrame>) {
-              if (connection_) {
-                connection_->Touch();
+              if (conn) {
+                conn->Touch();
                 uint8_t pending[8];
-                connection_->GetPendingChallenge(pending);
-                if (connection_->IsChallengePending() &&
+                conn->GetPendingChallenge(pending);
+                if (conn->IsChallengePending() &&
                     std::memcmp(pending, f.data, 8) == 0) {
-                  connection_->ClearPendingChallenge();
-                  connection_->SetPathValidated(true);
-                  connection_->SetPeer(peer);
+                  conn->ClearPendingChallenge();
+                  conn->SetPathValidated(true);
+                  conn->SetPeer(peer);
                 }
               }
             } else if constexpr (std::is_same_v<T, StopSendingFrame>) {
-              if (connection_) {
-                connection_->Touch();
-                auto stream = connection_->GetStream(f.stream_id);
+              if (conn) {
+                conn->Touch();
+                auto stream = conn->GetStream(f.stream_id);
                 if (stream) {
                   stream->Reset(f.error_code);
                   ResetStreamFrame reset;
                   reset.stream_id = f.stream_id;
                   reset.error_code = f.error_code;
                   reset.final_size = stream->GetSendOffset();
-                  auto pkt_out = connection_->CreatePacket({reset});
-                  auto bytes = connection_->SerializePacket(pkt_out);
-                  connection_->AddBytesSent(bytes.size());
+                  auto pkt_out = conn->CreatePacket({reset});
+                  auto bytes = conn->SerializePacket(pkt_out);
+                  conn->AddBytesSent(bytes.size());
                   sender_.Send(server_address_, bytes);
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxDataFrame>) {
-              if (connection_) {
-                connection_->Touch();
-                connection_->SetMaxSendData(f.max_data);
-                connection_->GenerateStreamPackets();
+              if (conn) {
+                conn->Touch();
+                conn->SetMaxSendData(f.max_data);
+                conn->GenerateStreamPackets();
                 SendPendingPackets();
                 if (flow_control_handler_) {
                   (void)worker_pool_->Enqueue([this]() {
@@ -6419,12 +6443,12 @@ class QuicClient {
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxStreamDataFrame>) {
-              if (connection_) {
-                connection_->Touch();
-                auto stream = connection_->GetStream(f.stream_id);
+              if (conn) {
+                conn->Touch();
+                auto stream = conn->GetStream(f.stream_id);
                 if (stream) {
                   stream->SetMaxSendOffset(f.max_stream_data);
-                  connection_->GenerateStreamPackets();
+                  conn->GenerateStreamPackets();
                   SendPendingPackets();
                   if (flow_control_handler_) {
                     (void)worker_pool_->Enqueue([this]() {
@@ -6442,10 +6466,10 @@ class QuicClient {
                 }
               }
             } else if constexpr (std::is_same_v<T, HandshakeDoneFrame>) {
-              if (connection_) {
-                connection_->Touch();
-                if (connection_->GetState() == ConnectionState::Handshaking) {
-                  connection_->SetState(ConnectionState::Connected);
+              if (conn) {
+                conn->Touch();
+                if (conn->GetState() == ConnectionState::Handshaking) {
+                  conn->SetState(ConnectionState::Connected);
                   internal::Log(
                       LogSeverity::Info, "QuicClient",
                       "Handshake confirmed via HANDSHAKE_DONE frame.");
@@ -6455,32 +6479,34 @@ class QuicClient {
           },
           frame);
     }
-    if (connection_ && pkt.IsAckEliciting()) {
+    if (conn && pkt.IsAckEliciting()) {
       SendAck(pkt.packet_type);
     }
   }
 
   void SendAck(uint8_t packet_type, bool force = false) {
-    if (!connection_) return;
+    auto conn = GetConnection();
+    if (!conn) return;
     if (!force && packet_type == 0 &&
-        connection_->GetPendingAckCount(packet_type) <
-            connection_->GetProfile().ack_packet_tolerance) {
+        conn->GetPendingAckCount(packet_type) <
+            conn->GetProfile().ack_packet_tolerance) {
       return;
     }
-    auto ack = connection_->GenerateAck(packet_type);
+    auto ack = conn->GenerateAck(packet_type);
     if (ack.acknowledged_packets.empty()) return;
     std::vector<QuicFrame> frames;
     frames.push_back(std::move(ack));
-    auto pkt = connection_->CreatePacket(std::move(frames), packet_type);
-    auto bytes = connection_->SerializePacket(pkt);
-    connection_->AddBytesSent(bytes.size());
+    auto pkt = conn->CreatePacket(std::move(frames), packet_type);
+    auto bytes = conn->SerializePacket(pkt);
+    conn->AddBytesSent(bytes.size());
     sender_.Send(server_address_, bytes);
   }
 
   void MaintenanceLoopTick() {
-    if (!connection_ ||
-        (connection_->GetState() != ConnectionState::Connected &&
-         connection_->GetState() != ConnectionState::Handshaking)) {
+    auto conn = GetConnection();
+    if (!conn ||
+        (conn->GetState() != ConnectionState::Connected &&
+         conn->GetState() != ConnectionState::Handshaking)) {
       return;
     }
 
@@ -6488,14 +6514,14 @@ class QuicClient {
     SendAck(0, true);
 
     // Process retransmissions with pacing
-    auto retransmits = connection_->GetRetransmissions();
+    auto retransmits = conn->GetRetransmissions();
     size_t retransmit_burst = 0;
     for (auto &pkt : retransmits) {
-      auto bytes = connection_->SerializePacket(pkt);
-      connection_->AddBytesSent(bytes.size());
+      auto bytes = conn->SerializePacket(pkt);
+      conn->AddBytesSent(bytes.size());
       sender_.Send(server_address_, bytes);
       retransmit_burst++;
-      const auto &profile = connection_->GetProfile();
+      const auto &profile = conn->GetProfile();
       if (profile.pacing_burst_packets > 0 && profile.pacing_delay_us > 0 &&
           retransmit_burst % profile.pacing_burst_packets == 0) {
         PreciseSleep(std::chrono::microseconds(profile.pacing_delay_us));
@@ -6520,6 +6546,7 @@ class QuicClient {
   std::shared_ptr<cpppubsub::Subscriber<QuicStreamDataEvent>> stream_sub_;
 
   cppudpnet::PeerAddress server_address_;
+  mutable std::mutex connection_mtx_;
   std::shared_ptr<QuicConnection> connection_;
 
   std::function<void(uint64_t, const std::vector<uint8_t> &, bool)>

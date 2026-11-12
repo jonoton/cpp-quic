@@ -3150,3 +3150,34 @@ TEST(StatelessResetTest, ServerEndpointSecretInitialization) {
   }
   EXPECT_TRUE(non_zero);
 }
+
+TEST(QuicClientThreadSafetyTest, ConcurrentConnectionAccess) {
+  cppquic::QuicClient client;
+  std::atomic<bool> stop{false};
+
+  // Multiple threads concurrently reading GetConnection, GetConnectionState, GetStats
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 4; ++i) {
+    readers.emplace_back([&client, &stop]() {
+      while (!stop.load()) {
+        auto conn = client.GetConnection();
+        (void)client.GetConnectionState();
+        (void)client.GetStats();
+        (void)client.CanSendOnStream(0, 100);
+        std::this_thread::yield();
+      }
+    });
+  }
+
+  // Main thread repeatedly calls Stop / Disconnect
+  for (int i = 0; i < 100; ++i) {
+    client.Disconnect();
+    client.Stop();
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+
+  stop.store(true);
+  for (auto &t : readers) {
+    t.join();
+  }
+}
