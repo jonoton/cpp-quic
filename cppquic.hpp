@@ -1516,6 +1516,7 @@ inline SSL_CTX *GetClientSSLContext() {
     SSL_CTX_set_verify(client_ctx, SSL_VERIFY_NONE, nullptr);
     SSL_CTX_set_keylog_callback(client_ctx, QuicKeylogCallback);
     SSL_CTX_set_quic_method(client_ctx, &quic_method);
+    SSL_CTX_set_ciphersuites(client_ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
   }
   return client_ctx;
 }
@@ -2908,7 +2909,7 @@ struct QuicCryptoContext {
   SSL *ssl = nullptr;
   BIO *rbio = nullptr;
   BIO *wbio = nullptr;
-  bool handshake_complete = false;
+  std::atomic<bool> handshake_complete{false};
 
   // Initial keys
   std::vector<uint8_t> initial_read_key;
@@ -4296,7 +4297,7 @@ class QuicConnection {
           conn_allowed = max_send_data_ - total_stream_bytes_sent_;
         }
         if (conn_allowed == 0) {
-          static int conn_blocked_count = 0;
+          static std::atomic<int> conn_blocked_count{0};
           if (conn_blocked_count++ % 5000 == 0) {
             internal::Log(LogSeverity::Info, "FlowControl",
                           std::string(is_server_ ? "Server" : "Client") +
@@ -4310,7 +4311,7 @@ class QuicConnection {
 
         auto frames = stream->PullWriteFrames(conn_allowed);
         if (frames.empty()) {
-          static int stream_blocked_count = 0;
+          static std::atomic<int> stream_blocked_count{0};
           if (stream_blocked_count++ % 5000 == 0 &&
               stream->GetState() == StreamState::Open &&
               !stream->IsSendBufferEmpty()) {
@@ -4774,6 +4775,7 @@ class QuicServer {
     SSL_CTX_set_quic_method(ssl_ctx_, &internal::quic_method);
     SSL_CTX_set_dh_auto(ssl_ctx_, 1);
     alpn_wire_ = internal::SerializeAlpnProtos(alpn_protos_);
+    SSL_CTX_set_ciphersuites(ssl_ctx_, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
     SSL_CTX_set_alpn_select_cb(ssl_ctx_, internal::QuicAlpnSelectCallback,
                                &alpn_wire_);
     if (!internal::GenerateSelfSignedCert(ssl_ctx_, cert_type)) {
@@ -4817,6 +4819,7 @@ class QuicServer {
    */
   void SetConnectionHandler(
       std::function<void(std::shared_ptr<QuicConnection>)> handler) {
+    std::lock_guard<std::mutex> lock(handlers_mtx_);
     connection_handler_ = std::move(handler);
   }
 
@@ -4827,6 +4830,7 @@ class QuicServer {
       std::function<void(std::shared_ptr<QuicConnection>, uint64_t stream_id,
                          const std::vector<uint8_t> &data, bool fin)>
           handler) {
+    std::lock_guard<std::mutex> lock(handlers_mtx_);
     stream_data_handler_ = std::move(handler);
   }
 
@@ -4835,6 +4839,7 @@ class QuicServer {
    */
   void SetErrorHandler(
       std::function<void(int error_code, const std::string &message)> handler) {
+    std::lock_guard<std::mutex> lock(handlers_mtx_);
     error_handler_ = std::move(handler);
     listener_.SetErrorHandler(handler);
   }
@@ -4844,6 +4849,7 @@ class QuicServer {
    */
   void SetFlowControlHandler(
       std::function<void(std::shared_ptr<QuicConnection>)> handler) {
+    std::lock_guard<std::mutex> lock(handlers_mtx_);
     flow_control_handler_ = std::move(handler);
   }
 
@@ -5687,6 +5693,7 @@ class QuicServer {
                      ConnectionIdHash>
       dcid_to_conn_;
 
+  mutable std::mutex handlers_mtx_;
   std::function<void(std::shared_ptr<QuicConnection>)> connection_handler_;
   std::function<void(std::shared_ptr<QuicConnection>, uint64_t,
                      const std::vector<uint8_t> &, bool)>
@@ -5745,6 +5752,7 @@ class QuicClient {
     SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_3_VERSION);
     SSL_CTX_set_quic_method(ssl_ctx_, &internal::quic_method);
     SSL_CTX_set_keylog_callback(ssl_ctx_, internal::QuicKeylogCallback);
+    SSL_CTX_set_ciphersuites(ssl_ctx_, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
     // Accept self-signed server certificates by default. Developers can supply
     // their own verified CA store via SSL_CTX_load_verify_locations if needed.
     SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
@@ -5802,6 +5810,7 @@ class QuicClient {
       std::function<void(uint64_t stream_id, const std::vector<uint8_t> &data,
                          bool fin)>
           handler) {
+    std::lock_guard<std::mutex> lock(handlers_mtx_);
     stream_data_handler_ = std::move(handler);
   }
 
@@ -5810,6 +5819,7 @@ class QuicClient {
    */
   void SetErrorHandler(
       std::function<void(int error_code, const std::string &message)> handler) {
+    std::lock_guard<std::mutex> lock(handlers_mtx_);
     error_handler_ = std::move(handler);
     sender_.SetErrorHandler(handler);
   }
@@ -5818,6 +5828,7 @@ class QuicClient {
    * @brief Sets the handler for flow-control updates.
    */
   void SetFlowControlHandler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lock(handlers_mtx_);
     flow_control_handler_ = std::move(handler);
   }
 
@@ -6611,6 +6622,7 @@ class QuicClient {
   mutable std::mutex connection_mtx_;
   std::shared_ptr<QuicConnection> connection_;
 
+  mutable std::mutex handlers_mtx_;
   std::function<void(uint64_t, const std::vector<uint8_t> &, bool)>
       stream_data_handler_;
   std::function<void(int, const std::string &)> error_handler_;
