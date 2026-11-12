@@ -3038,3 +3038,33 @@ TEST(QuicStreamTest, OutOfOrderOverlappingFragments) {
   std::string s(data.begin(), data.end());
   EXPECT_EQ(s, "HELLO WORLD");
 }
+
+
+TEST(ExceptionSafetyTest, ThrowingStreamDataHandlerDoesNotCrash) {
+  cppquic::QuicServer server(0);
+  server.SetStreamDataHandler([](std::shared_ptr<cppquic::QuicConnection>,
+                                 uint64_t, const std::vector<uint8_t> &, bool) {
+    throw std::runtime_error("Simulated user callback exception");
+  });
+
+  server.Start();
+  uint16_t port = server.GetLocalPort();
+
+  cppquic::QuicClient client;
+  client.SetStreamDataHandler([](uint64_t, const std::vector<uint8_t> &, bool) {
+    throw std::runtime_error("Simulated client callback exception");
+  });
+  client.Start();
+
+  EXPECT_NO_THROW({
+    client.Connect("127.0.0.1", port);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    uint64_t stream_id = client.OpenStream();
+    client.SendOnStream(stream_id, "ping");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    client.Disconnect();
+  });
+
+  client.Stop();
+  server.Stop();
+}

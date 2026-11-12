@@ -4805,10 +4805,26 @@ class QuicServer {
           try {
             if (ex) std::rethrow_exception(ex);
           } catch (const std::exception &e) {
-            if (error_handler_) error_handler_(0, e.what());
+            try {
+              if (error_handler_) error_handler_(0, e.what());
+            } catch (const std::exception &cb_e) {
+              internal::Log(LogSeverity::Error, "QuicServer",
+                            std::string("error_handler threw: ") + cb_e.what());
+            } catch (...) {
+              internal::Log(LogSeverity::Error, "QuicServer",
+                            "error_handler threw unknown exception");
+            }
           } catch (...) {
-            if (error_handler_)
-              error_handler_(0, "Unknown exception in worker pool");
+            try {
+              if (error_handler_)
+                error_handler_(0, "Unknown exception in worker pool");
+            } catch (const std::exception &cb_e) {
+              internal::Log(LogSeverity::Error, "QuicServer",
+                            std::string("error_handler threw: ") + cb_e.what());
+            } catch (...) {
+              internal::Log(LogSeverity::Error, "QuicServer",
+                            "error_handler threw unknown exception");
+            }
           }
         });
 
@@ -4816,8 +4832,16 @@ class QuicServer {
     event_worker_.AddSubscription(
         conn_sub_, [this](const QuicConnectionEvent &ev) {
           (void)worker_pool_->Enqueue([this, ev]() {
-            if (ev.state == ConnectionState::Connected && connection_handler_) {
-              connection_handler_(ev.connection);
+            try {
+              if (ev.state == ConnectionState::Connected && connection_handler_) {
+                connection_handler_(ev.connection);
+              }
+            } catch (const std::exception &e) {
+              internal::Log(LogSeverity::Error, "QuicServer",
+                            std::string("connection_handler threw: ") + e.what());
+            } catch (...) {
+              internal::Log(LogSeverity::Error, "QuicServer",
+                            "connection_handler threw unknown exception");
             }
           });
         });
@@ -4825,8 +4849,16 @@ class QuicServer {
     stream_sub_ = broker_.Subscribe<QuicStreamDataEvent>("stream_data_events");
     event_worker_.AddSubscription(
         stream_sub_, [this](const QuicStreamDataEvent &ev) {
-          if (stream_data_handler_) {
-            stream_data_handler_(ev.connection, ev.stream_id, ev.data, ev.fin);
+          try {
+            if (stream_data_handler_) {
+              stream_data_handler_(ev.connection, ev.stream_id, ev.data, ev.fin);
+            }
+          } catch (const std::exception &e) {
+            internal::Log(LogSeverity::Error, "QuicServer",
+                          std::string("stream_data_handler threw: ") + e.what());
+          } catch (...) {
+            internal::Log(LogSeverity::Error, "QuicServer",
+                          "stream_data_handler threw unknown exception");
           }
         });
 
@@ -5272,7 +5304,15 @@ class QuicServer {
                 conn->GenerateStreamPackets();
                 SendPendingPackets(conn);
                 if (flow_control_handler_) {
-                  flow_control_handler_(conn);
+                  try {
+                    flow_control_handler_(conn);
+                  } catch (const std::exception &e) {
+                    internal::Log(LogSeverity::Error, "QuicServer",
+                                  std::string("flow_control_handler threw: ") + e.what());
+                  } catch (...) {
+                    internal::Log(LogSeverity::Error, "QuicServer",
+                                  "flow_control_handler threw unknown exception");
+                  }
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxStreamDataFrame>) {
@@ -5284,7 +5324,15 @@ class QuicServer {
                   conn->GenerateStreamPackets();
                   SendPendingPackets(conn);
                   if (flow_control_handler_) {
-                    flow_control_handler_(conn);
+                    try {
+                      flow_control_handler_(conn);
+                    } catch (const std::exception &e) {
+                      internal::Log(LogSeverity::Error, "QuicServer",
+                                    std::string("flow_control_handler threw: ") + e.what());
+                    } catch (...) {
+                      internal::Log(LogSeverity::Error, "QuicServer",
+                                    "flow_control_handler threw unknown exception");
+                    }
                   }
                 }
               }
@@ -5679,18 +5727,42 @@ class QuicClient {
           try {
             if (ex) std::rethrow_exception(ex);
           } catch (const std::exception &e) {
-            if (error_handler_) error_handler_(0, e.what());
+            try {
+              if (error_handler_) error_handler_(0, e.what());
+            } catch (const std::exception &cb_e) {
+              internal::Log(LogSeverity::Error, "QuicClient",
+                            std::string("error_handler threw: ") + cb_e.what());
+            } catch (...) {
+              internal::Log(LogSeverity::Error, "QuicClient",
+                            "error_handler threw unknown exception");
+            }
           } catch (...) {
-            if (error_handler_)
-              error_handler_(0, "Unknown exception in worker pool");
+            try {
+              if (error_handler_)
+                error_handler_(0, "Unknown exception in worker pool");
+            } catch (const std::exception &cb_e) {
+              internal::Log(LogSeverity::Error, "QuicClient",
+                            std::string("error_handler threw: ") + cb_e.what());
+            } catch (...) {
+              internal::Log(LogSeverity::Error, "QuicClient",
+                            "error_handler threw unknown exception");
+            }
           }
         });
 
     stream_sub_ = broker_.Subscribe<QuicStreamDataEvent>("stream_data_events");
     event_worker_.AddSubscription(
         stream_sub_, [this](const QuicStreamDataEvent &ev) {
-          if (stream_data_handler_) {
-            stream_data_handler_(ev.stream_id, ev.data, ev.fin);
+          try {
+            if (stream_data_handler_) {
+              stream_data_handler_(ev.stream_id, ev.data, ev.fin);
+            }
+          } catch (const std::exception &e) {
+            internal::Log(LogSeverity::Error, "QuicClient",
+                          std::string("stream_data_handler threw: ") + e.what());
+          } catch (...) {
+            internal::Log(LogSeverity::Error, "QuicClient",
+                          "stream_data_handler threw unknown exception");
           }
         });
 
@@ -6195,7 +6267,15 @@ class QuicClient {
                 connection_->GenerateStreamPackets();
                 SendPendingPackets();
                 if (flow_control_handler_) {
-                  flow_control_handler_();
+                  try {
+                    flow_control_handler_();
+                  } catch (const std::exception &e) {
+                    internal::Log(LogSeverity::Error, "QuicClient",
+                                  std::string("flow_control_handler threw: ") + e.what());
+                  } catch (...) {
+                    internal::Log(LogSeverity::Error, "QuicClient",
+                                  "flow_control_handler threw unknown exception");
+                  }
                 }
               }
             } else if constexpr (std::is_same_v<T, PingFrame>) {
@@ -6261,8 +6341,17 @@ class QuicClient {
                 connection_->GenerateStreamPackets();
                 SendPendingPackets();
                 if (flow_control_handler_) {
-                  (void)worker_pool_->Enqueue(
-                      [this]() { flow_control_handler_(); });
+                  (void)worker_pool_->Enqueue([this]() {
+                    try {
+                      flow_control_handler_();
+                    } catch (const std::exception &e) {
+                      internal::Log(LogSeverity::Error, "QuicClient",
+                                    std::string("flow_control_handler threw: ") + e.what());
+                    } catch (...) {
+                      internal::Log(LogSeverity::Error, "QuicClient",
+                                    "flow_control_handler threw unknown exception");
+                    }
+                  });
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxStreamDataFrame>) {
@@ -6274,8 +6363,17 @@ class QuicClient {
                   connection_->GenerateStreamPackets();
                   SendPendingPackets();
                   if (flow_control_handler_) {
-                    (void)worker_pool_->Enqueue(
-                        [this]() { flow_control_handler_(); });
+                    (void)worker_pool_->Enqueue([this]() {
+                      try {
+                        flow_control_handler_();
+                      } catch (const std::exception &e) {
+                        internal::Log(LogSeverity::Error, "QuicClient",
+                                      std::string("flow_control_handler threw: ") + e.what());
+                      } catch (...) {
+                        internal::Log(LogSeverity::Error, "QuicClient",
+                                      "flow_control_handler threw unknown exception");
+                      }
+                    });
                   }
                 }
               }
