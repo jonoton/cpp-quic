@@ -240,7 +240,8 @@ TEST(QuicPacketTest, SerializeDeserializeStreamFrame) {
 
 TEST(QuicPacketTest, SerializeDeserializeEncrypted) {
   cppquic::QuicPacket pkt;
-  pkt.connection_id = cppquic::internal::GenerateConnectionId();
+  pkt.connection_id = cppquic::ConnectionId{
+      {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, 8};
   pkt.packet_number = 1;
 
   cppquic::StreamFrame sf;
@@ -259,8 +260,13 @@ TEST(QuicPacketTest, SerializeDeserializeEncrypted) {
   EXPECT_EQ(bytes[0], 0x43);  // Short Header type byte
 
   cppquic::QuicPacket decoded;
-  // Should fail to decode without keys
+  // Should fail to decode without keys (deterministic ciphertext)
   EXPECT_FALSE(cppquic::QuicPacket::Deserialize(bytes, decoded));
+
+  // Should fail to decode with wrong keys (AEAD authentication)
+  std::vector<uint8_t> wrong_key(16, 0x99);
+  EXPECT_FALSE(
+      cppquic::QuicPacket::Deserialize(bytes, decoded, &wrong_key, &dummy_iv));
 
   // Should succeed with correct keys
   EXPECT_TRUE(
