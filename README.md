@@ -5,7 +5,7 @@
 ## Features
 - **Header-Only:** Include `cppquic.hpp` in your project.
 - **Cross-Platform:** Native support for Windows (`Winsock2`) and POSIX (`poll`).
-- **TLS 1.3 Encryption:** Mandatory TLS handshake, ALPN negotiation, transport parameters configuration, and AES-GCM (128/256-bit) packet encryption with AAD and header protection using LibreSSL (default) or OpenSSL.
+- **TLS 1.3 Encryption:** Mandatory TLS handshake, ALPN negotiation, transport parameters configuration, AES-GCM (128/256-bit) packet encryption with AAD and header protection using LibreSSL (default) or OpenSSL, and RFC 9001 §6 key updates.
 - **QUIC Protocol:** Connection IDs, multiplexed streams, packet numbering, RFC 9000 compliant ACK ranges (sparse ACKs), and retransmission.
 - **Multiplexed Streams:** Multiple bidirectional or unidirectional streams over a single connection.
 - **Reliable Delivery:** Packet-level ACK tracking with time-based retransmission.

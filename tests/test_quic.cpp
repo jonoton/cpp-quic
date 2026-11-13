@@ -3331,3 +3331,373 @@ TEST(ClientTlsConfigTest, ConfigGettersAndSetters) {
   EXPECT_TRUE(client.GetTlsConfig().verify_peer);
   EXPECT_EQ(client.GetTlsConfig().server_name, "other.org");
 }
+
+// ============================================================================
+// RFC 9001 §6 Key Update Tests
+// ============================================================================
+
+namespace {
+
+void SetupPaired1RttConnections(
+    std::shared_ptr<cppquic::QuicConnection> &client_conn,
+    std::shared_ptr<cppquic::QuicConnection> &server_conn,
+    bool mark_handshake_complete = true) {
+  cppquic::ConnectionId cid_c = cppquic::internal::GenerateConnectionId(8);
+  cppquic::ConnectionId cid_s = cppquic::internal::GenerateConnectionId(8);
+  cppudpnet::PeerAddress dummy_peer;
+
+  client_conn = std::make_shared<cppquic::QuicConnection>(cid_c, cid_s, dummy_peer, false);
+  server_conn = std::make_shared<cppquic::QuicConnection>(cid_s, cid_c, dummy_peer, true);
+
+  std::vector<uint8_t> c2s_secret(32, 0xA1);
+  std::vector<uint8_t> s2c_secret(32, 0xB2);
+
+  std::vector<uint8_t> c2s_key, c2s_iv, c2s_hp;
+  cppquic::internal::DeriveQuicKeys(c2s_secret.data(), c2s_secret.size(), 16, 16,
+                                    c2s_key, c2s_iv, c2s_hp);
+  std::vector<uint8_t> s2c_key, s2c_iv, s2c_hp;
+  cppquic::internal::DeriveQuicKeys(s2c_secret.data(), s2c_secret.size(), 16, 16,
+                                    s2c_key, s2c_iv, s2c_hp);
+
+  auto cctx = client_conn->GetCryptoContext();
+  cctx->write_secret = c2s_secret;
+  cctx->write_key_len = 16;
+  cctx->write_key = c2s_key;
+  cctx->write_iv = c2s_iv;
+  cctx->write_hp = c2s_hp;
+  cctx->read_secret = s2c_secret;
+  cctx->read_key_len = 16;
+  cctx->read_key = s2c_key;
+  cctx->read_iv = s2c_iv;
+  cctx->read_hp = s2c_hp;
+  cctx->handshake_complete = mark_handshake_complete;
+
+  auto sctx = server_conn->GetCryptoContext();
+  sctx->read_secret = c2s_secret;
+  sctx->read_key_len = 16;
+  sctx->read_key = c2s_key;
+  sctx->read_iv = c2s_iv;
+  sctx->read_hp = c2s_hp;
+  sctx->write_secret = s2c_secret;
+  sctx->write_key_len = 16;
+  sctx->write_key = s2c_key;
+  sctx->write_iv = s2c_iv;
+  sctx->write_hp = s2c_hp;
+  sctx->handshake_complete = mark_handshake_complete;
+
+  if (mark_handshake_complete) {
+    client_conn->SetState(cppquic::ConnectionState::Connected);
+    server_conn->SetState(cppquic::ConnectionState::Connected);
+  }
+}
+
+}  // namespace
+
+TEST(KeyUpdateTest, ShortHeaderKeyPhaseBitRoundtrip) {
+  std::vector<uint8_t> secret(32, 0x42);
+  std::vector<uint8_t> key, iv, hp;
+  cppquic::internal::DeriveQuicKeys(secret.data(), secret.size(), 16, 16, key, iv, hp);
+
+  for (bool phase : {false, true}) {
+    cppquic::QuicPacket pkt;
+    pkt.packet_type = 0;
+    pkt.key_phase = phase;
+    pkt.connection_id = cppquic::internal::GenerateConnectionId(8);
+    pkt.packet_number = phase ? 17 : 16;
+    pkt.frames.push_back(cppquic::PingFrame{});
+
+    auto wire = pkt.Serialize(&key, &iv, &hp);
+    bool peeked_phase = !phase;
+    uint64_t peeked_pn = 0;
+    ASSERT_TRUE(cppquic::QuicPacket::PeekShortHeaderKeyPhaseAndPn(
+        wire, &hp, 8, 15, peeked_phase, peeked_pn));
+    EXPECT_EQ(peeked_phase, phase);
+    EXPECT_EQ(peeked_pn, pkt.packet_number);
+
+    cppquic::QuicPacket out;
+    ASSERT_TRUE(cppquic::QuicPacket::Deserialize(wire, out, &key, &iv, &hp, 8, 15));
+    EXPECT_EQ(out.key_phase, phase);
+    EXPECT_EQ(out.packet_number, pkt.packet_number);
+  }
+}
+
+TEST(KeyUpdateTest, DeriveNextApplicationKeysSha256AndSha384) {
+  // SHA-256 / AES-128-GCM
+  std::vector<uint8_t> sec256(32, 0x11);
+  std::vector<uint8_t> next_sec256, next_key256, next_iv256;
+  ASSERT_TRUE(cppquic::internal::DeriveNextApplicationKeys(
+      sec256, 16, next_sec256, next_key256, next_iv256));
+  EXPECT_EQ(next_sec256.size(), 32u);
+  EXPECT_EQ(next_key256.size(), 16u);
+  EXPECT_EQ(next_iv256.size(), 12u);
+  EXPECT_NE(next_sec256, sec256);
+  EXPECT_EQ(next_sec256,
+            cppquic::internal::HKDF_Expand_Label_QUIC(sec256, "ku", {}, 32));
+  EXPECT_EQ(next_key256,
+            cppquic::internal::HKDF_Expand_Label_QUIC(next_sec256, "key", {}, 16));
+  EXPECT_EQ(next_iv256,
+            cppquic::internal::HKDF_Expand_Label_QUIC(next_sec256, "iv", {}, 12));
+
+  // SHA-384 / AES-256-GCM
+  std::vector<uint8_t> sec384(48, 0x22);
+  std::vector<uint8_t> next_sec384, next_key384, next_iv384;
+  ASSERT_TRUE(cppquic::internal::DeriveNextApplicationKeys(
+      sec384, 32, next_sec384, next_key384, next_iv384));
+  EXPECT_EQ(next_sec384.size(), 48u);
+  EXPECT_EQ(next_key384.size(), 32u);
+  EXPECT_EQ(next_iv384.size(), 12u);
+  EXPECT_NE(next_sec384, sec384);
+  EXPECT_EQ(next_sec384,
+            cppquic::internal::HKDF_Expand_Label_QUIC(sec384, "ku", {}, 48));
+  EXPECT_EQ(next_key384,
+            cppquic::internal::HKDF_Expand_Label_QUIC(next_sec384, "key", {}, 32));
+  EXPECT_EQ(next_iv384,
+            cppquic::internal::HKDF_Expand_Label_QUIC(next_sec384, "iv", {}, 12));
+}
+
+TEST(KeyUpdateTest, GatingPreHandshakeAndBeforeAck) {
+  std::shared_ptr<cppquic::QuicConnection> client_conn, server_conn;
+  SetupPaired1RttConnections(client_conn, server_conn, /*mark_handshake_complete=*/false);
+
+  // Disallowed prior to handshake completion (RFC 9001 §6.2)
+  EXPECT_FALSE(client_conn->InitiateKeyUpdate());
+  EXPECT_FALSE(client_conn->GetKeyPhase());
+  EXPECT_EQ(client_conn->GetKeyUpdateCount(), 0u);
+
+  client_conn->GetCryptoContext()->handshake_complete = true;
+  server_conn->GetCryptoContext()->handshake_complete = true;
+  client_conn->SetState(cppquic::ConnectionState::Connected);
+  server_conn->SetState(cppquic::ConnectionState::Connected);
+
+  // First initiation succeeds
+  ASSERT_TRUE(client_conn->InitiateKeyUpdate());
+  EXPECT_TRUE(client_conn->GetKeyPhase());
+  EXPECT_EQ(client_conn->GetKeyUpdateCount(), 1u);
+  EXPECT_TRUE(client_conn->IsKeyUpdatePendingAck());
+
+  // Subsequent key update disallowed before ACK of packet protected with new key
+  EXPECT_FALSE(client_conn->InitiateKeyUpdate());
+
+  // Client sends packet in new phase (pn 0); Server receives and rotates
+  auto ping = client_conn->CreatePingPacket();
+  EXPECT_TRUE(ping.key_phase);
+  auto wire = client_conn->SerializePacket(ping);
+
+  cppquic::QuicPacket decoded;
+  ASSERT_TRUE(server_conn->DeserializePacket(wire, decoded));
+  EXPECT_TRUE(server_conn->GetKeyPhase());
+  EXPECT_EQ(server_conn->GetKeyUpdateCount(), 1u);
+
+  // Server sends packet carrying ACK in new phase; Client processes ACK
+  cppquic::AckFrame ack;
+  ack.largest_acknowledged = ping.packet_number;
+  ack.acknowledged_packets = {ping.packet_number};
+  auto ack_pkt = server_conn->CreatePacket({ack});
+  EXPECT_TRUE(ack_pkt.key_phase);
+  auto ack_wire = server_conn->SerializePacket(ack_pkt);
+
+  cppquic::QuicPacket decoded_ack;
+  ASSERT_TRUE(client_conn->DeserializePacket(ack_wire, decoded_ack));
+  ASSERT_FALSE(decoded_ack.frames.empty());
+  client_conn->ProcessAck(std::get<cppquic::AckFrame>(decoded_ack.frames[0]));
+  EXPECT_FALSE(client_conn->IsKeyUpdatePendingAck());
+
+  // Second initiation now succeeds (phase 1 -> phase 0)
+  ASSERT_TRUE(client_conn->InitiateKeyUpdate());
+  EXPECT_FALSE(client_conn->GetKeyPhase());
+  EXPECT_EQ(client_conn->GetKeyUpdateCount(), 2u);
+}
+
+TEST(KeyUpdateTest, ForgedKeyPhaseFlipRejectedWithoutStateMutation) {
+  std::shared_ptr<cppquic::QuicConnection> client_conn, server_conn;
+  SetupPaired1RttConnections(client_conn, server_conn);
+
+  // Deliver normal gen-0 packet first
+  auto p0 = client_conn->CreatePingPacket();
+  auto wire0 = client_conn->SerializePacket(p0);
+  cppquic::QuicPacket out0;
+  ASSERT_TRUE(server_conn->DeserializePacket(wire0, out0));
+  server_conn->RecordReceivedPacket(out0.packet_number, out0.packet_type, true);
+
+  // Craft a forged packet claiming key_phase=true protected with bogus key
+  std::vector<uint8_t> bogus_key(16, 0xFF);
+  std::vector<uint8_t> bogus_iv(12, 0xEE);
+  cppquic::QuicPacket forged;
+  forged.packet_type = 0;
+  forged.key_phase = true;
+  forged.connection_id = server_conn->GetLocalConnectionId();
+  forged.packet_number = 99;
+  forged.frames.push_back(cppquic::PingFrame{});
+  auto forged_wire = forged.Serialize(
+      &bogus_key, &bogus_iv, &client_conn->GetCryptoContext()->write_hp);
+
+  cppquic::QuicPacket discarded;
+  EXPECT_FALSE(server_conn->DeserializePacket(forged_wire, discarded));
+  EXPECT_FALSE(server_conn->GetKeyPhase());
+  EXPECT_EQ(server_conn->GetKeyUpdateCount(), 0u);
+
+  // Genuine gen-0 packets still decrypt cleanly
+  auto p1 = client_conn->CreatePingPacket();
+  auto wire1 = client_conn->SerializePacket(p1);
+  cppquic::QuicPacket out1;
+  ASSERT_TRUE(server_conn->DeserializePacket(wire1, out1));
+  EXPECT_EQ(out1.packet_number, p1.packet_number);
+}
+
+TEST(KeyUpdateTest, ReorderedPreviousPhasePacketAfterKeyUpdate) {
+  std::shared_ptr<cppquic::QuicConnection> client_conn, server_conn;
+  SetupPaired1RttConnections(client_conn, server_conn);
+
+  // Exchange packet 0 in phase 0
+  auto pkt0 = client_conn->CreatePingPacket();
+  auto wire0 = client_conn->SerializePacket(pkt0);
+  cppquic::QuicPacket out;
+  ASSERT_TRUE(server_conn->DeserializePacket(wire0, out));
+  server_conn->RecordReceivedPacket(out.packet_number, out.packet_type, true);
+
+  // Client creates and serializes pkt1 in phase 0, but network delays it
+  auto pkt1_delayed = client_conn->CreatePingPacket();
+  auto wire1_delayed = client_conn->SerializePacket(pkt1_delayed);
+
+  // Client initiates key update (0 -> 1) and sends pkt2 in phase 1
+  ASSERT_TRUE(client_conn->InitiateKeyUpdate());
+  auto pkt2 = client_conn->CreatePingPacket();
+  auto wire2 = client_conn->SerializePacket(pkt2);
+
+  // Server receives pkt2 first -> rotates 0 -> 1
+  ASSERT_TRUE(server_conn->DeserializePacket(wire2, out));
+  server_conn->RecordReceivedPacket(out.packet_number, out.packet_type, true);
+  EXPECT_TRUE(server_conn->GetKeyPhase());
+  EXPECT_EQ(server_conn->GetKeyUpdateCount(), 1u);
+
+  // Delayed pkt1 from phase 0 now arrives -> decrypted using prev_read_key
+  cppquic::QuicPacket delayed_out;
+  ASSERT_TRUE(server_conn->DeserializePacket(wire1_delayed, delayed_out));
+  EXPECT_EQ(delayed_out.packet_number, pkt1_delayed.packet_number);
+  EXPECT_FALSE(delayed_out.key_phase);
+  // Key phase & update count must NOT mutate on reordered old-phase packet
+  EXPECT_TRUE(server_conn->GetKeyPhase());
+  EXPECT_EQ(server_conn->GetKeyUpdateCount(), 1u);
+}
+
+TEST(KeyUpdateTest, EndToEndLoopbackKeyUpdateBothDirections) {
+  cppquic::QuicServer server(0);
+  std::mutex srv_mtx;
+  std::vector<std::string> server_msgs;
+  std::shared_ptr<cppquic::QuicConnection> server_conn;
+
+  server.SetConnectionHandler([&](std::shared_ptr<cppquic::QuicConnection> conn) {
+    std::lock_guard<std::mutex> lock(srv_mtx);
+    server_conn = conn;
+  });
+
+  server.SetStreamDataHandler([&](std::shared_ptr<cppquic::QuicConnection> conn,
+                                  uint64_t stream_id,
+                                  const std::vector<uint8_t> &data,
+                                  bool fin) {
+    std::string msg(data.begin(), data.end());
+    {
+      std::lock_guard<std::mutex> lock(srv_mtx);
+      server_msgs.push_back(msg);
+    }
+    server.SendOnStream(conn, stream_id, "echo:" + msg, fin);
+  });
+
+  server.Start();
+  uint16_t port = server.GetLocalPort();
+
+  cppquic::ClientTlsConfig tls_cfg;
+  tls_cfg.verify_peer = false;
+  cppquic::QuicClient client(tls_cfg);
+
+  std::mutex cli_mtx;
+  std::vector<std::string> client_msgs;
+  client.SetStreamDataHandler(
+      [&](uint64_t /*stream_id*/, const std::vector<uint8_t> &data, bool /*fin*/) {
+        std::lock_guard<std::mutex> lock(cli_mtx);
+        client_msgs.emplace_back(data.begin(), data.end());
+      });
+
+  client.Start();
+  ASSERT_TRUE(client.Connect("127.0.0.1", port, 3000));
+  ASSERT_TRUE(WaitFor([&]() {
+    std::lock_guard<std::mutex> lock(srv_mtx);
+    return server_conn != nullptr;
+  }, std::chrono::milliseconds(2000)));
+
+  auto cli_conn = client.GetConnection();
+  ASSERT_NE(cli_conn, nullptr);
+
+  // 1. Exchange message before any key update (phase 0)
+  uint64_t s1 = client.OpenStream(true);
+  client.SendOnStream(s1, "msg1", true);
+  ASSERT_TRUE(WaitFor([&]() {
+    std::lock_guard<std::mutex> lock(cli_mtx);
+    return client_msgs.size() >= 1;
+  }, std::chrono::milliseconds(2000)));
+  EXPECT_FALSE(client.GetKeyPhase());
+  EXPECT_FALSE(server_conn->GetKeyPhase());
+
+  // 2. Client initiates key update #1 (phase 0 -> 1)
+  ASSERT_TRUE(client.InitiateKeyUpdate());
+  ASSERT_TRUE(WaitFor([&]() {
+    return server_conn->GetKeyPhase() && server_conn->GetKeyUpdateCount() == 1 &&
+           !cli_conn->IsKeyUpdatePendingAck();
+  }, std::chrono::milliseconds(2000)));
+
+  uint64_t s2 = client.OpenStream(true);
+  client.SendOnStream(s2, "msg2", true);
+  ASSERT_TRUE(WaitFor([&]() {
+    std::lock_guard<std::mutex> lock(cli_mtx);
+    return client_msgs.size() >= 2;
+  }, std::chrono::milliseconds(2000)));
+
+  // Wait until server's key update #1 write packet is ACKed so server can also initiate
+  ASSERT_TRUE(WaitFor([&]() {
+    return !server_conn->IsKeyUpdatePendingAck();
+  }, std::chrono::milliseconds(2000)));
+
+  // 3. Server initiates key update #2 (phase 1 -> 0)
+  ASSERT_TRUE(server.InitiateKeyUpdate(server_conn));
+  ASSERT_TRUE(WaitFor([&]() {
+    return !client.GetKeyPhase() && client.GetKeyUpdateCount() == 2 &&
+           !server_conn->IsKeyUpdatePendingAck();
+  }, std::chrono::milliseconds(2000)));
+
+  // Wait until client's ack-eliciting packet clears if needed, then client initiates #3 (phase 0 -> 1)
+  uint64_t s3 = client.OpenStream(true);
+  client.SendOnStream(s3, "msg3", true);
+  ASSERT_TRUE(WaitFor([&]() {
+    std::lock_guard<std::mutex> lock(cli_mtx);
+    return client_msgs.size() >= 3;
+  }, std::chrono::milliseconds(2000)));
+
+  ASSERT_TRUE(WaitFor([&]() {
+    return !cli_conn->IsKeyUpdatePendingAck();
+  }, std::chrono::milliseconds(2000)));
+
+  ASSERT_TRUE(client.InitiateKeyUpdate());
+  ASSERT_TRUE(WaitFor([&]() {
+    return server_conn->GetKeyPhase() && server_conn->GetKeyUpdateCount() == 3;
+  }, std::chrono::milliseconds(2000)));
+
+  uint64_t s4 = client.OpenStream(true);
+  client.SendOnStream(s4, "msg4", true);
+  ASSERT_TRUE(WaitFor([&]() {
+    std::lock_guard<std::mutex> lock(cli_mtx);
+    return client_msgs.size() >= 4;
+  }, std::chrono::milliseconds(2000)));
+
+  {
+    std::lock_guard<std::mutex> lock(cli_mtx);
+    ASSERT_EQ(client_msgs.size(), 4u);
+    EXPECT_EQ(client_msgs[0], "echo:msg1");
+    EXPECT_EQ(client_msgs[1], "echo:msg2");
+    EXPECT_EQ(client_msgs[2], "echo:msg3");
+    EXPECT_EQ(client_msgs[3], "echo:msg4");
+  }
+
+  client.Disconnect();
+  client.Stop();
+  server.Stop();
+}

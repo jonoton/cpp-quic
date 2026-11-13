@@ -48,7 +48,7 @@
 namespace cppquic {
 
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 14;
+constexpr int VERSION_MINOR = 15;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -379,6 +379,22 @@ inline std::vector<uint8_t> HKDF_Expand_Label_QUIC(
   hkdf_label.push_back(static_cast<uint8_t>(context.size()));
   hkdf_label.insert(hkdf_label.end(), context.begin(), context.end());
   return HKDF_Expand(secret, hkdf_label, length);
+}
+
+// RFC 9001 §6.1: Header protection keys do not rotate across key updates.
+inline bool DeriveNextApplicationKeys(const std::vector<uint8_t> &secret,
+                                      size_t key_len,
+                                      std::vector<uint8_t> &next_secret,
+                                      std::vector<uint8_t> &next_key,
+                                      std::vector<uint8_t> &next_iv) {
+  if (secret.empty() || (key_len != 16 && key_len != 32)) {
+    return false;
+  }
+  next_secret = HKDF_Expand_Label_QUIC(secret, "ku", {}, secret.size());
+  next_key = HKDF_Expand_Label_QUIC(next_secret, "key", {}, key_len);
+  next_iv = HKDF_Expand_Label_QUIC(next_secret, "iv", {}, 12);
+  return next_secret.size() == secret.size() && next_key.size() == key_len &&
+         next_iv.size() == 12;
 }
 
 }  // namespace internal
@@ -1631,6 +1647,7 @@ using internal::ParseTransportParameters;
 struct QuicPacket {
   uint8_t packet_type =
       0;  // 0 = 1-RTT (Short Header), 1 = Initial, 2 = Handshake
+  bool key_phase = false;
   ConnectionId connection_id;
   ConnectionId source_connection_id;
   uint64_t packet_number = 0;
@@ -1696,7 +1713,8 @@ struct QuicPacket {
       internal::WriteUint32(buf, static_cast<uint32_t>(packet_number));
     } else {
       // Short Header (1-RTT)
-      internal::WriteUint8(buf, 0x43);
+      uint8_t first = static_cast<uint8_t>(0x43 | (key_phase ? 0x04 : 0x00));
+      internal::WriteUint8(buf, first);
       connection_id.Serialize(buf);
       pn_offset = buf.size();
       internal::WriteUint32(buf, static_cast<uint32_t>(packet_number));
@@ -1831,6 +1849,53 @@ struct QuicPacket {
   }
 
   /**
+   * @brief Unmasks a Short Header packet just enough to read its key phase bit
+   * and decoded packet number without modifying any state.
+   */
+  static bool PeekShortHeaderKeyPhaseAndPn(const std::vector<uint8_t> &data,
+                                           const std::vector<uint8_t> *hp,
+                                           uint8_t expected_conn_id_len,
+                                           uint64_t largest_pn,
+                                           bool &key_phase_out,
+                                           uint64_t &pn_out) {
+    if (data.empty() || (data[0] & 0x80) != 0) return false;
+    size_t pn_offset = 1 + static_cast<size_t>(expected_conn_id_len);
+    size_t sample_offset = pn_offset + 4;
+    if (data.size() <= pn_offset) return false;
+
+    uint8_t first = data[0];
+    uint8_t pn_bytes[4] = {0, 0, 0, 0};
+    size_t avail_pn = std::min<size_t>(4, data.size() - pn_offset);
+    for (size_t i = 0; i < avail_pn; ++i) {
+      pn_bytes[i] = data[pn_offset + i];
+    }
+
+    if (hp && !hp->empty()) {
+      if (data.size() < sample_offset + 16) return false;
+      uint8_t mask[16];
+      if (!internal::ComputeHPMask(*hp, data.data() + sample_offset, mask)) {
+        return false;
+      }
+      first ^= (mask[0] & 0x1f);
+      for (size_t i = 0; i < avail_pn; ++i) {
+        pn_bytes[i] ^= mask[1 + i];
+      }
+    }
+
+    uint8_t pn_len = (first & 0x03) + 1;
+    if (pn_offset + pn_len > data.size()) return false;
+
+    uint32_t truncated_pn = 0;
+    for (size_t i = 0; i < pn_len; ++i) {
+      truncated_pn = (truncated_pn << 8) | pn_bytes[i];
+    }
+
+    key_phase_out = (first & 0x04) != 0;
+    pn_out = internal::DecodePacketNumber(largest_pn, truncated_pn, pn_len * 8);
+    return true;
+  }
+
+  /**
    * @brief Deserializes a packet from a byte buffer.
    * @return true on success, false on malformed data.
    */
@@ -1899,6 +1964,7 @@ struct QuicPacket {
     uint8_t first = dec_buf[offset++];
 
     if (is_long) {
+      out.key_phase = false;
       uint8_t type = (first >> 4) & 0x03;
       if (type == 0) {
         out.packet_type = 1;  // Initial
@@ -1993,6 +2059,7 @@ struct QuicPacket {
     } else {
       // Short Header (1-RTT)
       out.packet_type = 0;
+      out.key_phase = (first & 0x04) != 0;
       if (!ConnectionId::Deserialize(dec_buf, len, offset, out.connection_id,
                                      expected_conn_id_len))
         return false;
@@ -2927,13 +2994,28 @@ struct QuicCryptoContext {
   std::vector<uint8_t> handshake_write_iv;
   std::vector<uint8_t> handshake_write_hp;
 
-  // 1-RTT keys
+  // 1-RTT keys & RFC 9001 §6 Key Update state
+  std::vector<uint8_t> read_secret;
+  size_t read_key_len = 16;
   std::vector<uint8_t> read_key;
   std::vector<uint8_t> read_iv;
   std::vector<uint8_t> read_hp;
+
+  std::vector<uint8_t> write_secret;
+  size_t write_key_len = 16;
   std::vector<uint8_t> write_key;
   std::vector<uint8_t> write_iv;
   std::vector<uint8_t> write_hp;
+
+  std::vector<uint8_t> prev_read_key;
+  std::vector<uint8_t> prev_read_iv;
+  bool has_prev_read_keys = false;
+  bool key_phase = false;
+  uint64_t lowest_pn_current_phase = UINT64_MAX;
+  bool awaiting_key_update_ack = false;
+  bool awaiting_peer_key_phase_sync = false;
+  uint64_t key_update_min_sent_pn = 0;
+  uint64_t key_update_count = 0;
 
   // 0-RTT keys
   std::vector<uint8_t> zerortt_read_key;
@@ -3108,39 +3190,51 @@ class QuicConnection {
       std::vector<uint8_t> secret = internal::HexToBytes(secret_hex);
       size_t key_len = (secret.size() == 48) ? 32 : 16;
       size_t hp_len = (secret.size() == 48) ? 32 : 16;
-      if (is_server_) {
-        crypto_ctx_->read_key =
-            internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
-        crypto_ctx_->read_iv =
-            internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
-        crypto_ctx_->read_hp =
-            internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
-      } else {
-        crypto_ctx_->write_key =
-            internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
-        crypto_ctx_->write_iv =
-            internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
-        crypto_ctx_->write_hp =
-            internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
+      if (crypto_ctx_->key_update_count == 0) {
+        if (is_server_) {
+          crypto_ctx_->read_secret = secret;
+          crypto_ctx_->read_key_len = key_len;
+          crypto_ctx_->read_key =
+              internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
+          crypto_ctx_->read_iv =
+              internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
+          crypto_ctx_->read_hp =
+              internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
+        } else {
+          crypto_ctx_->write_secret = secret;
+          crypto_ctx_->write_key_len = key_len;
+          crypto_ctx_->write_key =
+              internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
+          crypto_ctx_->write_iv =
+              internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
+          crypto_ctx_->write_hp =
+              internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
+        }
       }
     } else if (type == "SERVER_TRAFFIC_SECRET_0") {
       std::vector<uint8_t> secret = internal::HexToBytes(secret_hex);
       size_t key_len = (secret.size() == 48) ? 32 : 16;
       size_t hp_len = (secret.size() == 48) ? 32 : 16;
-      if (is_server_) {
-        crypto_ctx_->write_key =
-            internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
-        crypto_ctx_->write_iv =
-            internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
-        crypto_ctx_->write_hp =
-            internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
-      } else {
-        crypto_ctx_->read_key =
-            internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
-        crypto_ctx_->read_iv =
-            internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
-        crypto_ctx_->read_hp =
-            internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
+      if (crypto_ctx_->key_update_count == 0) {
+        if (is_server_) {
+          crypto_ctx_->write_secret = secret;
+          crypto_ctx_->write_key_len = key_len;
+          crypto_ctx_->write_key =
+              internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
+          crypto_ctx_->write_iv =
+              internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
+          crypto_ctx_->write_hp =
+              internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
+        } else {
+          crypto_ctx_->read_secret = secret;
+          crypto_ctx_->read_key_len = key_len;
+          crypto_ctx_->read_key =
+              internal::HKDF_Expand_Label_QUIC(secret, "key", {}, key_len);
+          crypto_ctx_->read_iv =
+              internal::HKDF_Expand_Label_QUIC(secret, "iv", {}, 12);
+          crypto_ctx_->read_hp =
+              internal::HKDF_Expand_Label_QUIC(secret, "hp", {}, hp_len);
+        }
       }
     }
   }
@@ -3421,6 +3515,10 @@ class QuicConnection {
                                 uint8_t packet_type = 0) {
     QuicPacket pkt;
     pkt.packet_type = packet_type;
+    pkt.key_phase =
+        (packet_type == 0 && crypto_ctx_ && !crypto_ctx_->write_key.empty())
+            ? crypto_ctx_->key_phase
+            : false;
     pkt.connection_id = remote_connection_id_;
     pkt.source_connection_id = local_connection_id_;
     pkt.packet_number = next_packet_number_++;
@@ -3519,7 +3617,15 @@ class QuicConnection {
         }
       }
     }
-    auto bytes = pkt.Serialize(write_key, write_iv, write_hp);
+    QuicPacket effective_pkt = pkt;
+    if (pkt.packet_type == 0 && crypto_ctx_ && !crypto_ctx_->write_key.empty()) {
+      effective_pkt.key_phase = crypto_ctx_->key_phase;
+      if (crypto_ctx_->awaiting_key_update_ack &&
+          pkt.packet_number < crypto_ctx_->key_update_min_sent_pn) {
+        crypto_ctx_->key_update_min_sent_pn = pkt.packet_number;
+      }
+    }
+    auto bytes = effective_pkt.Serialize(write_key, write_iv, write_hp);
 
     auto it = sent_packets_.find(pkt.packet_number);
     if (it != sent_packets_.end()) {
@@ -3596,6 +3702,108 @@ class QuicConnection {
     }
     uint8_t expected_len = local_connection_id_.length;
     uint64_t largest_pn = largest_received_packet_[packet_type];
+
+    if (packet_type == 0 && crypto_ctx_ && !crypto_ctx_->read_key.empty()) {
+      bool pkt_key_phase = false;
+      uint64_t pkt_pn = 0;
+      if (!QuicPacket::PeekShortHeaderKeyPhaseAndPn(
+              data, &crypto_ctx_->read_hp, expected_len, largest_pn,
+              pkt_key_phase, pkt_pn)) {
+        return false;
+      }
+
+      if (pkt_key_phase == crypto_ctx_->key_phase) {
+        bool res = QuicPacket::Deserialize(
+            data, out, &crypto_ctx_->read_key, &crypto_ctx_->read_iv,
+            &crypto_ctx_->read_hp, expected_len, largest_pn);
+        if (res) {
+          crypto_ctx_->awaiting_peer_key_phase_sync = false;
+          if (out.packet_number < crypto_ctx_->lowest_pn_current_phase) {
+            crypto_ctx_->lowest_pn_current_phase = out.packet_number;
+          }
+        } else {
+          internal::Log(
+              LogSeverity::Warn, "QuicConnection",
+              "Deserialize failed for 1-RTT packet. size=" +
+                  std::to_string(data.size()));
+        }
+        return res;
+      }
+
+      // Delayed / reordered packet from previous key phase (RFC 9001 §6.3)
+      if (crypto_ctx_->has_prev_read_keys &&
+          pkt_pn < crypto_ctx_->lowest_pn_current_phase) {
+        bool res = QuicPacket::Deserialize(
+            data, out, &crypto_ctx_->prev_read_key, &crypto_ctx_->prev_read_iv,
+            &crypto_ctx_->read_hp, expected_len, largest_pn);
+        if (!res) {
+          internal::Log(
+              LogSeverity::Warn, "QuicConnection",
+              "Deserialize failed with previous phase keys. size=" +
+                  std::to_string(data.size()));
+        }
+        return res;
+      }
+
+      // Peer-initiated Key Update (RFC 9001 §6.3)
+      if (!crypto_ctx_->handshake_complete ||
+          crypto_ctx_->awaiting_peer_key_phase_sync ||
+          crypto_ctx_->read_secret.empty() ||
+          crypto_ctx_->write_secret.empty()) {
+        internal::Log(
+            LogSeverity::Warn, "QuicConnection",
+            "Rejected unexpected 1-RTT key phase flip");
+        return false;
+      }
+
+      std::vector<uint8_t> next_read_secret;
+      std::vector<uint8_t> next_read_key;
+      std::vector<uint8_t> next_read_iv;
+      if (!internal::DeriveNextApplicationKeys(
+              crypto_ctx_->read_secret, crypto_ctx_->read_key_len,
+              next_read_secret, next_read_key, next_read_iv)) {
+        return false;
+      }
+
+      // Verify AEAD authentication before committing any key rotation!
+      if (!QuicPacket::Deserialize(data, out, &next_read_key, &next_read_iv,
+                                   &crypto_ctx_->read_hp, expected_len,
+                                   largest_pn)) {
+        internal::Log(
+            LogSeverity::Warn, "QuicConnection",
+            "Key update decryption failed (forged or invalid packet)");
+        return false;
+      }
+
+      std::vector<uint8_t> next_write_secret;
+      std::vector<uint8_t> next_write_key;
+      std::vector<uint8_t> next_write_iv;
+      if (!internal::DeriveNextApplicationKeys(
+              crypto_ctx_->write_secret, crypto_ctx_->write_key_len,
+              next_write_secret, next_write_key, next_write_iv)) {
+        return false;
+      }
+
+      crypto_ctx_->prev_read_key = std::move(crypto_ctx_->read_key);
+      crypto_ctx_->prev_read_iv = std::move(crypto_ctx_->read_iv);
+      crypto_ctx_->has_prev_read_keys = true;
+
+      crypto_ctx_->read_secret = std::move(next_read_secret);
+      crypto_ctx_->read_key = std::move(next_read_key);
+      crypto_ctx_->read_iv = std::move(next_read_iv);
+      crypto_ctx_->key_phase = pkt_key_phase;
+      crypto_ctx_->lowest_pn_current_phase = out.packet_number;
+
+      crypto_ctx_->write_secret = std::move(next_write_secret);
+      crypto_ctx_->write_key = std::move(next_write_key);
+      crypto_ctx_->write_iv = std::move(next_write_iv);
+      crypto_ctx_->key_update_min_sent_pn = next_packet_number_;
+      crypto_ctx_->awaiting_key_update_ack = true;
+      crypto_ctx_->awaiting_peer_key_phase_sync = false;
+      crypto_ctx_->key_update_count++;
+      return true;
+    }
+
     bool res = QuicPacket::Deserialize(data, out, read_key, read_iv, read_hp,
                                        expected_len, largest_pn);
     if (!res) {
@@ -3789,6 +3997,11 @@ class QuicConnection {
 
       auto it = sent_packets_.find(target_pn);
       if (it != sent_packets_.end()) {
+        if (crypto_ctx_ && crypto_ctx_->awaiting_key_update_ack &&
+            it->second.packet_type == 0 &&
+            target_pn >= crypto_ctx_->key_update_min_sent_pn) {
+          crypto_ctx_->awaiting_key_update_ack = false;
+        }
         // Update RTT estimate (RFC 9002 §5)
         double sample_ms = std::chrono::duration<double, std::milli>(
                                now - it->second.send_time)
@@ -3952,6 +4165,10 @@ class QuicConnection {
         pkt.packet_number = next_packet_number_++;
         pkt.frames = it->second.frames;
         pkt.packet_type = it->second.packet_type;
+        pkt.key_phase =
+            (pkt.packet_type == 0 && crypto_ctx_ && !crypto_ctx_->write_key.empty())
+                ? crypto_ctx_->key_phase
+                : false;
 
         // Track the new packet
         SentPacketInfo new_info;
@@ -3996,6 +4213,80 @@ class QuicConnection {
   QuicPacket CreateAppClosePacket(uint64_t error_code,
                                   const std::string &reason = "") {
     return CreateClosePacket(error_code, reason, true);
+  }
+
+  /**
+   * @brief Initiates an RFC 9001 §6 1-RTT key update.
+   * @return True if keys were rotated, false if handshake is incomplete or a
+   * previous key update has not yet been acknowledged.
+   */
+  bool InitiateKeyUpdate() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!crypto_ctx_ || !crypto_ctx_->handshake_complete ||
+        state_ == ConnectionState::Closed ||
+        crypto_ctx_->awaiting_key_update_ack ||
+        crypto_ctx_->awaiting_peer_key_phase_sync ||
+        crypto_ctx_->read_secret.empty() ||
+        crypto_ctx_->write_secret.empty() ||
+        crypto_ctx_->read_key.empty() ||
+        crypto_ctx_->write_key.empty()) {
+      return false;
+    }
+
+    std::vector<uint8_t> next_write_secret, next_write_key, next_write_iv;
+    std::vector<uint8_t> next_read_secret, next_read_key, next_read_iv;
+    if (!internal::DeriveNextApplicationKeys(
+            crypto_ctx_->write_secret, crypto_ctx_->write_key_len,
+            next_write_secret, next_write_key, next_write_iv) ||
+        !internal::DeriveNextApplicationKeys(
+            crypto_ctx_->read_secret, crypto_ctx_->read_key_len,
+            next_read_secret, next_read_key, next_read_iv)) {
+      return false;
+    }
+
+    crypto_ctx_->prev_read_key = std::move(crypto_ctx_->read_key);
+    crypto_ctx_->prev_read_iv = std::move(crypto_ctx_->read_iv);
+    crypto_ctx_->has_prev_read_keys = true;
+
+    crypto_ctx_->write_secret = std::move(next_write_secret);
+    crypto_ctx_->write_key = std::move(next_write_key);
+    crypto_ctx_->write_iv = std::move(next_write_iv);
+    crypto_ctx_->read_secret = std::move(next_read_secret);
+    crypto_ctx_->read_key = std::move(next_read_key);
+    crypto_ctx_->read_iv = std::move(next_read_iv);
+
+    crypto_ctx_->key_phase = !crypto_ctx_->key_phase;
+    crypto_ctx_->lowest_pn_current_phase = UINT64_MAX;
+    crypto_ctx_->key_update_min_sent_pn = next_packet_number_;
+    crypto_ctx_->awaiting_key_update_ack = true;
+    crypto_ctx_->awaiting_peer_key_phase_sync = true;
+    crypto_ctx_->key_update_count++;
+    return true;
+  }
+
+  /**
+   * @brief Returns the current 1-RTT Key Phase bit.
+   */
+  bool GetKeyPhase() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return crypto_ctx_ ? crypto_ctx_->key_phase : false;
+  }
+
+  /**
+   * @brief Returns the number of completed 1-RTT key updates.
+   */
+  uint64_t GetKeyUpdateCount() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return crypto_ctx_ ? crypto_ctx_->key_update_count : 0;
+  }
+
+  /**
+   * @brief Returns true if a key update is waiting for an ACK before another
+   * key update can be initiated.
+   */
+  bool IsKeyUpdatePendingAck() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return crypto_ctx_ ? crypto_ctx_->awaiting_key_update_ack : false;
   }
 
   /**
@@ -4609,7 +4900,10 @@ inline int quic_set_read_secret(SSL *ssl, enum ssl_encryption_level_t level,
     crypto_ctx->handshake_read_key = key;
     crypto_ctx->handshake_read_iv = iv;
     crypto_ctx->handshake_read_hp = hp;
-  } else if (level == ssl_encryption_application) {
+  } else if (level == ssl_encryption_application &&
+             crypto_ctx->key_update_count == 0) {
+    crypto_ctx->read_secret.assign(secret, secret + secret_len);
+    crypto_ctx->read_key_len = key_len;
     crypto_ctx->read_key = key;
     crypto_ctx->read_iv = iv;
     crypto_ctx->read_hp = hp;
@@ -4636,7 +4930,10 @@ inline int quic_set_write_secret(SSL *ssl, enum ssl_encryption_level_t level,
     crypto_ctx->handshake_write_key = key;
     crypto_ctx->handshake_write_iv = iv;
     crypto_ctx->handshake_write_hp = hp;
-  } else if (level == ssl_encryption_application) {
+  } else if (level == ssl_encryption_application &&
+             crypto_ctx->key_update_count == 0) {
+    crypto_ctx->write_secret.assign(secret, secret + secret_len);
+    crypto_ctx->write_key_len = key_len;
     crypto_ctx->write_key = key;
     crypto_ctx->write_iv = iv;
     crypto_ctx->write_hp = hp;
@@ -5173,6 +5470,26 @@ class QuicServer {
     auto it = connections_.find(id);
     if (it != connections_.end()) return it->second;
     return nullptr;
+  }
+
+  /**
+   * @brief Initiates an RFC 9001 §6 key update on a connection.
+   * @param conn The target connection.
+   * @param send_ping If true, immediately sends an ACK-eliciting PING packet
+   * protected with the new keys to trigger peer rotation and acknowledgment.
+   */
+  bool InitiateKeyUpdate(std::shared_ptr<QuicConnection> conn,
+                         bool send_ping = true) {
+    if (!conn || !conn->InitiateKeyUpdate()) {
+      return false;
+    }
+    if (send_ping) {
+      auto ping_pkt = conn->CreatePingPacket();
+      auto bytes = conn->SerializePacket(ping_pkt);
+      conn->AddBytesSent(bytes.size());
+      listener_.Send(conn->GetPeer(), bytes);
+    }
+    return true;
   }
 
  private:
@@ -6260,6 +6577,41 @@ class QuicClient {
   std::shared_ptr<QuicConnection> GetConnection() const {
     std::lock_guard<std::mutex> lock(connection_mtx_);
     return connection_;
+  }
+
+  /**
+   * @brief Initiates an RFC 9001 §6 key update on the active connection.
+   * @param send_ping If true, immediately sends an ACK-eliciting PING packet
+   * protected with the new keys to trigger peer rotation and acknowledgment.
+   */
+  bool InitiateKeyUpdate(bool send_ping = true) {
+    auto conn = GetConnection();
+    if (!conn || !conn->InitiateKeyUpdate()) {
+      return false;
+    }
+    if (send_ping) {
+      auto ping_pkt = conn->CreatePingPacket();
+      auto bytes = conn->SerializePacket(ping_pkt);
+      conn->AddBytesSent(bytes.size());
+      sender_.Send(server_address_, bytes);
+    }
+    return true;
+  }
+
+  /**
+   * @brief Returns the current 1-RTT Key Phase bit of the active connection.
+   */
+  bool GetKeyPhase() const {
+    auto conn = GetConnection();
+    return conn ? conn->GetKeyPhase() : false;
+  }
+
+  /**
+   * @brief Returns the number of completed 1-RTT key updates.
+   */
+  uint64_t GetKeyUpdateCount() const {
+    auto conn = GetConnection();
+    return conn ? conn->GetKeyUpdateCount() : 0;
   }
 
   /**
