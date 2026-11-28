@@ -133,7 +133,7 @@ server.SetCertificate("server.crt", "server.key");
 The server negotiates TLS 1.3 only, with the `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384` cipher suites.
 
 ### ALPN Configuration
-Configure the application-layer protocols supported by the server (default: `{"h3"}`).
+Configure the application-layer protocols supported by the server (default: `{"h3"}`). Call this before `Start()`; afterwards it throws `std::runtime_error`.
 
 ```cpp
 server.SetAlpnProtos({"h3", "h3-29"});
@@ -174,7 +174,7 @@ server.SetLocalCidLength(16);
 ```
 
 ### Stateless Reset Secret
-Stateless reset tokens are derived from the connection ID and a private 32-byte secret, which is random by default. Set a fixed secret if a restarted server, or another server in a cluster, needs to produce the same tokens. Keep the secret private.
+Stateless reset tokens are derived from the connection ID and a private 32-byte secret, which is random by default. Each connection's token is sent to the client in the `stateless_reset_token` transport parameter. Set a fixed secret if a restarted server, or another server in a cluster, needs to produce the same tokens. Keep the secret private.
 
 ```cpp
 server.SetStatelessResetSecret(my_32_byte_secret);

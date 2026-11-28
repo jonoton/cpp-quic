@@ -1736,7 +1736,7 @@ TEST(IntegrationTest, ConnectionMigrationAndPathValidation) {
   EXPECT_EQ(client_conn->GetPeer().port, 33333);
 }
 
-TEST(IntegrationTest, ZeroRTTData) {
+TEST(IntegrationTest, ZeroRTTPacketsAreRejected) {
   cppquic::ConnectionId client_cid{1, 2, 3, 4, 5, 6, 7, 8};
   cppquic::ConnectionId server_cid{8, 7, 6, 5, 4, 3, 2, 1};
   cppudpnet::PeerAddress client_addr{"127.0.0.1", 11111};
@@ -1747,78 +1747,103 @@ TEST(IntegrationTest, ZeroRTTData) {
   auto server_conn = std::make_shared<cppquic::QuicConnection>(
       server_cid, client_cid, client_addr, true, nullptr, server_cid);
 
-  client_conn->SetState(cppquic::ConnectionState::Handshaking);
-  server_conn->SetState(cppquic::ConnectionState::Handshaking);
+  // 0-RTT is not supported: the connection refuses to serialize early data.
+  cppquic::StreamFrame sf;
+  sf.stream_id = 0;
+  sf.data = {'0', '-', 'R', 'T', 'T'};
+  auto p1 = client_conn->CreatePacket({sf}, 3);
+  EXPECT_TRUE(client_conn->SerializePacket(p1).empty());
 
-  uint64_t stream_id = 4;
-  auto stream = client_conn->GetOrCreateStream(stream_id);
-  std::vector<uint8_t> data = {'0', '-', 'R', 'T', 'T'};
-  stream->AppendWriteData(data, false);
-  client_conn->GenerateStreamPackets();
+  // A 0-RTT packet built by anyone (here with arbitrary keys) is discarded.
+  cppquic::QuicPacket raw;
+  raw.packet_type = 3;
+  raw.connection_id = server_cid;
+  raw.source_connection_id = client_cid;
+  raw.packet_number = 0;
+  raw.frames.push_back(sf);
+  std::vector<uint8_t> key(16, 0x01), iv(12, 0x02);
+  auto bytes = raw.Serialize(&key, &iv);
+  ASSERT_FALSE(bytes.empty());
+  cppquic::QuicPacket out;
+  EXPECT_FALSE(server_conn->DeserializePacket(bytes, out));
+}
 
-  ASSERT_TRUE(client_conn->HasPendingPackets());
-  auto f1 = client_conn->PopPendingPacket();
-  auto p1 = client_conn->CreatePacket(std::move(f1), 3);
-  auto b1 = client_conn->SerializePacket(p1);
+TEST(IntegrationTest, ApplicationDataHeldUntilOneRttKeys) {
+  cppquic::ConnectionId client_cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppquic::ConnectionId server_cid{8, 7, 6, 5, 4, 3, 2, 1};
+  cppudpnet::PeerAddress server_addr{"127.0.0.1", 22222};
 
-  cppquic::QuicPacket s_pkt;
-  bool ok = server_conn->DeserializePacket(b1, s_pkt);
-  ASSERT_TRUE(ok);
-  ASSERT_EQ(s_pkt.packet_type, 3);
+  auto conn = std::make_shared<cppquic::QuicConnection>(
+      client_cid, server_cid, server_addr, false, nullptr);
+  conn->SetState(cppquic::ConnectionState::Handshaking);
 
-  bool stream_frame_found = false;
-  for (const auto& frame : s_pkt.frames) {
-    if (std::holds_alternative<cppquic::StreamFrame>(frame)) {
-      stream_frame_found = true;
-      const auto& sf = std::get<cppquic::StreamFrame>(frame);
-      EXPECT_EQ(sf.stream_id, stream_id);
-      EXPECT_EQ(sf.data, data);
-    }
-  }
-  EXPECT_TRUE(stream_frame_found);
+  auto stream = conn->GetOrCreateStream(0);
+  stream->AppendWriteData(std::vector<uint8_t>{'h', 'i'}, false);
+  conn->GenerateStreamPackets();
+  ASSERT_TRUE(conn->HasPendingPackets());
+
+  // Before 1-RTT keys exist, queued stream data must not be released...
+  std::vector<cppquic::QuicFrame> frames;
+  EXPECT_FALSE(conn->PopPendingPacketIfSendable(1200, frames));
+  // ...and a 1-RTT packet must not be protected with the public Initial keys.
+  auto ping = conn->CreatePingPacket();
+  EXPECT_TRUE(conn->SerializePacket(ping).empty());
+
+  // Once 1-RTT keys are installed the data is released.
+  auto ctx = conn->GetCryptoContext();
+  ctx->write_key = std::vector<uint8_t>(16, 0x0A);
+  ctx->write_iv = std::vector<uint8_t>(12, 0x0B);
+  ctx->write_hp = std::vector<uint8_t>(16, 0x0C);
+  EXPECT_TRUE(conn->PopPendingPacketIfSendable(1200, frames));
+  auto pkt = conn->CreatePacket(std::move(frames));
+  EXPECT_FALSE(conn->SerializePacket(pkt).empty());
+}
+
+TEST(IntegrationTest, EncryptionFailureDropsPacketInsteadOfPlaintext) {
+  cppquic::QuicPacket pkt;
+  pkt.packet_type = 0;
+  pkt.connection_id = cppquic::ConnectionId{1, 2, 3, 4, 5, 6, 7, 8};
+  pkt.packet_number = 1;
+  cppquic::StreamFrame sf;
+  sf.stream_id = 0;
+  sf.data = {'s', 'e', 'c', 'r', 'e', 't'};
+  pkt.frames.push_back(sf);
+
+  std::vector<uint8_t> bad_key(5, 0x01);  // invalid AES key length
+  std::vector<uint8_t> iv(12, 0x02);
+  EXPECT_TRUE(pkt.Serialize(&bad_key, &iv).empty());
 }
 
 TEST(IntegrationTest, StatelessReset) {
   cppquic::ConnectionId client_cid{1, 2, 3, 4, 5, 6, 7, 8};
   cppquic::ConnectionId server_cid{8, 7, 6, 5, 4, 3, 2, 1};
-  cppudpnet::PeerAddress client_addr{"127.0.0.1", 11111};
   cppudpnet::PeerAddress server_addr{"127.0.0.1", 22222};
 
   auto client_conn = std::make_shared<cppquic::QuicConnection>(
       client_cid, server_cid, server_addr, false, nullptr);
 
-  client_conn->SetState(cppquic::ConnectionState::Connected);
-  client_conn->GetCryptoContext()->handshake_complete = true;
-  client_conn->GetCryptoContext()->read_key = std::vector<uint8_t>(16, 0xA);
-  client_conn->GetCryptoContext()->read_iv = std::vector<uint8_t>(12, 0xB);
-
-  uint8_t expected_token[16];
-  cppquic::internal::DeriveStatelessResetToken(server_cid, expected_token);
+  std::vector<uint8_t> secret(32, 0x5A);
+  uint8_t token[16];
+  cppquic::internal::DeriveStatelessResetToken(server_cid, secret, token);
 
   std::vector<uint8_t> reset_pkt(40);
-  reset_pkt[0] = 0x43;
-  for (size_t i = 1; i < 24; ++i) {
-    reset_pkt[i] = static_cast<uint8_t>(std::rand() & 0xFF);
-  }
-  std::memcpy(reset_pkt.data() + 24, expected_token, 16);
+  cppquic::internal::SecureRandomBytes(reset_pkt.data(), 24);
+  reset_pkt[0] = 0x40 | (reset_pkt[0] & 0x3f);
+  std::memcpy(reset_pkt.data() + 24, token, 16);
 
-  cppquic::QuicPacket pkt;
-  bool ok = client_conn->DeserializePacket(reset_pkt, pkt);
-  ASSERT_FALSE(ok);
+  // Without a token from the peer, nothing is accepted as a reset; in
+  // particular not one derived from the public default salt.
+  EXPECT_FALSE(client_conn->IsStatelessReset(reset_pkt));
+  std::vector<uint8_t> default_reset = reset_pkt;
+  cppquic::internal::DeriveStatelessResetToken(server_cid,
+                                               default_reset.data() + 24);
+  EXPECT_FALSE(client_conn->IsStatelessReset(default_reset));
 
-  bool reset_detected = false;
-  if (reset_pkt.size() >= 21) {
-    uint8_t token[16];
-    cppquic::internal::DeriveStatelessResetToken(
-        client_conn->GetRemoteConnectionId(), token);
-    if (std::memcmp(reset_pkt.data() + reset_pkt.size() - 16, token, 16) == 0) {
-      reset_detected = true;
-      client_conn->SetState(cppquic::ConnectionState::Closed);
-    }
-  }
-
-  EXPECT_TRUE(reset_detected);
-  EXPECT_EQ(client_conn->GetState(), cppquic::ConnectionState::Closed);
+  client_conn->SetPeerStatelessResetToken(token);
+  EXPECT_TRUE(client_conn->IsStatelessReset(reset_pkt));
+  EXPECT_FALSE(client_conn->IsStatelessReset(default_reset));
+  std::vector<uint8_t> too_short(reset_pkt.end() - 20, reset_pkt.end());
+  EXPECT_FALSE(client_conn->IsStatelessReset(too_short));
 }
 
 TEST(StandardQUICComplianceTest, VariableLengthCidAndHeaderProtection) {
@@ -3706,4 +3731,522 @@ TEST(KeyUpdateTest, EndToEndLoopbackKeyUpdateBothDirections) {
   client.Disconnect();
   client.Stop();
   server.Stop();
+}
+
+
+// ============================================================================
+// Security and protocol hardening
+// ============================================================================
+
+TEST(SecureRandomTest, RandomBytesAndConnectionIds) {
+  auto a = cppquic::internal::GenerateRandomBytes(32);
+  auto b = cppquic::internal::GenerateRandomBytes(32);
+  ASSERT_EQ(a.size(), 32u);
+  EXPECT_NE(a, b);
+  EXPECT_TRUE(cppquic::internal::GenerateRandomBytes(0).empty());
+
+  for (int i = 0; i < 100; ++i) {
+    auto id = cppquic::internal::GenerateConnectionId(4);
+    EXPECT_EQ(id.length, 4);
+    EXPECT_FALSE(id.IsZero());
+  }
+  EXPECT_NE(cppquic::internal::GenerateConnectionId(),
+            cppquic::internal::GenerateConnectionId());
+}
+
+TEST(SecureRandomTest, PathChallengesAreUnpredictable) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppudpnet::PeerAddress peer{"127.0.0.1", 22222};
+  cppquic::QuicConnection c1(cid, cid, peer, false, nullptr);
+  cppquic::QuicConnection c2(cid, cid, peer, false, nullptr);
+  c1.InitiatePathValidation({"127.0.0.1", 33333});
+  c2.InitiatePathValidation({"127.0.0.1", 33333});
+  uint8_t d1[8], d2[8];
+  c1.GetPendingChallenge(d1);
+  c2.GetPendingChallenge(d2);
+  // std::rand() without seeding gave identical challenges for both.
+  EXPECT_NE(std::memcmp(d1, d2, 8), 0);
+}
+
+TEST(StatelessResetTest, TokenAdvertisedInTransportParameters) {
+  cppquic::QuicServer server(0);
+  std::mutex mtx;
+  std::shared_ptr<cppquic::QuicConnection> server_conn;
+  server.SetConnectionHandler([&](std::shared_ptr<cppquic::QuicConnection> c) {
+    std::lock_guard<std::mutex> lock(mtx);
+    server_conn = c;
+  });
+  server.Start();
+
+  cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
+  client.Start();
+  ASSERT_TRUE(client.Connect("127.0.0.1", server.GetLocalPort(), 3000));
+  ASSERT_TRUE(WaitFor([&]() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return server_conn != nullptr;
+  }, std::chrono::milliseconds(2000)));
+
+  auto cli_conn = client.GetConnection();
+  ASSERT_NE(cli_conn, nullptr);
+  ASSERT_TRUE(cli_conn->HasPeerTransportParameters());
+  EXPECT_TRUE(cli_conn->GetPeerTransportParameters().has_stateless_reset_token);
+
+  // The advertised token is the one the server derives from its secret.
+  uint8_t expected[16];
+  cppquic::internal::DeriveStatelessResetToken(
+      server_conn->GetLocalConnectionId(), server.GetStatelessResetSecret(),
+      expected);
+  EXPECT_EQ(std::memcmp(cli_conn->GetPeerTransportParameters()
+                            .stateless_reset_token,
+                        expected, 16),
+            0);
+
+  // A stateless reset datagram carrying that token closes the client.
+  std::vector<uint8_t> reset(40);
+  cppquic::internal::SecureRandomBytes(reset.data(), 24);
+  reset[0] = 0x40 | (reset[0] & 0x3f);
+  std::memcpy(reset.data() + 1, cli_conn->GetLocalConnectionId().data,
+              cli_conn->GetLocalConnectionId().length);
+  std::memcpy(reset.data() + 24, expected, 16);
+  EXPECT_TRUE(cli_conn->IsStatelessReset(reset));
+
+  cppudpnet::UdpSender raw;
+  raw.Start();
+  raw.Send("127.0.0.1", client.GetLocalPort(), reset);
+  EXPECT_TRUE(WaitFor([&]() {
+    return client.GetConnectionState() == cppquic::ConnectionState::Closed;
+  }, std::chrono::milliseconds(2000)));
+  raw.Stop();
+  client.Stop();
+  server.Stop();
+}
+
+TEST(MaxStreamsTest, PeerCanRaiseStreamLimit) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppudpnet::PeerAddress peer{"127.0.0.1", 22222};
+  cppquic::QuicConnection conn(cid, cid, peer, false, nullptr);
+
+  uint64_t initial = conn.GetPeerMaxStreamsBidi();
+  for (uint64_t i = 0; i < initial; ++i) conn.AllocateStreamId(true);
+  EXPECT_THROW(conn.AllocateStreamId(true), std::runtime_error);
+
+  cppquic::MaxStreamsFrame f;
+  f.unidirectional = false;
+  f.max_streams = initial + 5;
+  EXPECT_TRUE(conn.OnMaxStreams(f));
+  EXPECT_EQ(conn.GetPeerMaxStreamsBidi(), initial + 5);
+  EXPECT_NO_THROW(conn.AllocateStreamId(true));
+
+  // Limits never decrease, and values above 2^60 are rejected.
+  f.max_streams = 1;
+  EXPECT_TRUE(conn.OnMaxStreams(f));
+  EXPECT_EQ(conn.GetPeerMaxStreamsBidi(), initial + 5);
+  f.max_streams = (UINT64_C(1) << 60) + 1;
+  EXPECT_FALSE(conn.OnMaxStreams(f));
+
+  f.unidirectional = true;
+  f.max_streams = 500;
+  EXPECT_TRUE(conn.OnMaxStreams(f));
+  EXPECT_EQ(conn.GetPeerMaxStreamsUni(), 500u);
+}
+
+TEST(MaxStreamsTest, MaxStreamsFrameRoundTrip) {
+  cppquic::QuicPacket pkt;
+  pkt.packet_type = 0;
+  pkt.connection_id = cppquic::ConnectionId{1, 2, 3, 4, 5, 6, 7, 8};
+  cppquic::MaxStreamsFrame f;
+  f.unidirectional = true;
+  f.max_streams = 1234;
+  pkt.frames.push_back(f);
+  auto bytes = pkt.Serialize();
+  cppquic::QuicPacket out;
+  ASSERT_TRUE(cppquic::QuicPacket::Deserialize(bytes, out));
+  ASSERT_EQ(out.frames.size(), 1u);
+  ASSERT_TRUE(std::holds_alternative<cppquic::MaxStreamsFrame>(out.frames[0]));
+  auto g = std::get<cppquic::MaxStreamsFrame>(out.frames[0]);
+  EXPECT_TRUE(g.unidirectional);
+  EXPECT_EQ(g.max_streams, 1234u);
+}
+
+TEST(StreamValidationTest, ViolationsReturnTransportErrors) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppudpnet::PeerAddress peer{"127.0.0.1", 22222};
+  cppquic::QuicProfile profile;
+  profile.max_streams_bidi = 2;
+  profile.initial_max_stream_data = 1000;
+  profile.initial_max_data = 1500;
+  cppquic::QuicConnection server(cid, cid, peer, true, nullptr,
+                                 cppquic::ConnectionId{}, {"h3"}, profile);
+  uint64_t code = 0;
+  std::string reason;
+
+  cppquic::StreamFrame ok;
+  ok.stream_id = 0;
+  ok.data.assign(100, 'a');
+  EXPECT_NE(server.ValidateIncomingStreamFrame(ok, code, reason), nullptr);
+  EXPECT_EQ(code, 0u);
+
+  // Data on a server-initiated unidirectional stream (id 3) from the client
+  cppquic::StreamFrame bad_dir;
+  bad_dir.stream_id = 3;
+  bad_dir.data = {'x'};
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(bad_dir, code, reason), nullptr);
+  EXPECT_EQ(code, cppquic::QuicConnection::kStreamStateError);
+
+  // Client bidi stream index 2 exceeds max_streams_bidi = 2
+  cppquic::StreamFrame too_many;
+  too_many.stream_id = 8;
+  too_many.data = {'x'};
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(too_many, code, reason), nullptr);
+  EXPECT_EQ(code, cppquic::QuicConnection::kStreamLimitError);
+
+  // Beyond the 1000-byte stream window
+  cppquic::StreamFrame over_stream;
+  over_stream.stream_id = 0;
+  over_stream.offset = 990;
+  over_stream.data.assign(20, 'b');
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(over_stream, code, reason),
+            nullptr);
+  EXPECT_EQ(code, cppquic::QuicConnection::kFlowControlError);
+
+  // Stream 4 within its own window but past the 1500-byte connection limit
+  cppquic::StreamFrame s4;
+  s4.stream_id = 4;
+  s4.data.assign(1000, 'c');
+  EXPECT_NE(server.ValidateIncomingStreamFrame(s4, code, reason), nullptr);
+  cppquic::StreamFrame s0_more;
+  s0_more.stream_id = 0;
+  s0_more.offset = 100;
+  s0_more.data.assign(500, 'd');
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(s0_more, code, reason), nullptr);
+  EXPECT_EQ(code, cppquic::QuicConnection::kFlowControlError);
+
+  // Offsets beyond 2^62-1
+  cppquic::StreamFrame huge;
+  huge.stream_id = 0;
+  huge.offset = UINT64_C(1) << 62;
+  huge.data = {'e'};
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(huge, code, reason), nullptr);
+  EXPECT_EQ(code, cppquic::QuicConnection::kFlowControlError);
+
+  // Retransmitted data already within limits is still accepted
+  EXPECT_NE(server.ValidateIncomingStreamFrame(ok, code, reason), nullptr);
+  EXPECT_EQ(code, 0u);
+}
+
+TEST(StreamValidationTest, ServerClosesConnectionOnStreamStateViolation) {
+  cppquic::QuicServer server(0);
+  std::atomic<bool> connected{false};
+  server.SetConnectionHandler(
+      [&](std::shared_ptr<cppquic::QuicConnection>) { connected = true; });
+  server.Start();
+
+  cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
+  client.Start();
+  ASSERT_TRUE(client.Connect("127.0.0.1", server.GetLocalPort(), 3000));
+  ASSERT_TRUE(WaitFor([&]() { return connected.load(); },
+                      std::chrono::milliseconds(2000)));
+  ASSERT_EQ(server.GetActiveConnectionCount(), 1u);
+
+  // Send data on stream 3, a server-initiated unidirectional stream.
+  cppquic::StreamFrame bad;
+  bad.stream_id = 3;
+  bad.data = {'b', 'a', 'd'};
+  client.GetConnection()->QueuePendingPacket({bad});
+  client.SendPendingPackets();
+
+  EXPECT_TRUE(WaitFor([&]() { return server.GetActiveConnectionCount() == 0; },
+                      std::chrono::milliseconds(2000)));
+  EXPECT_TRUE(WaitFor([&]() {
+    return client.GetConnectionState() == cppquic::ConnectionState::Closed;
+  }, std::chrono::milliseconds(2000)));
+  client.Stop();
+  server.Stop();
+}
+
+TEST(ClientTlsConfigTest, MissingCaFileThrows) {
+  cppquic::ClientTlsConfig cfg;
+  cfg.ca_file = "/nonexistent/cppquic-test-ca.pem";
+  EXPECT_THROW({ cppquic::QuicClient client(cfg); }, std::runtime_error);
+
+  cppquic::QuicClient client;
+  EXPECT_THROW(client.SetTlsConfig(cfg), std::runtime_error);
+  // A failed update leaves the previous settings in place.
+  EXPECT_TRUE(client.GetTlsConfig().ca_file.empty());
+  EXPECT_TRUE(client.GetTlsConfig().verify_peer);
+}
+
+TEST(ClientTlsConfigTest, ReenablingVerificationRejectsSelfSigned) {
+  cppquic::QuicServer server(0);
+  server.Start();
+
+  cppquic::ClientTlsConfig cfg;
+  cfg.verify_peer = false;
+  cppquic::QuicClient client(cfg);
+  client.SetAllowSelfSigned(false);
+  EXPECT_TRUE(client.GetTlsConfig().verify_peer);
+  client.Start();
+  EXPECT_FALSE(client.Connect("127.0.0.1", server.GetLocalPort(), 1000));
+  client.Stop();
+  server.Stop();
+}
+
+TEST(QuicServerConfigTest, SetAlpnProtosAfterStartThrows) {
+  cppquic::QuicServer server(0);
+  EXPECT_NO_THROW(server.SetAlpnProtos({"h3", "hq-interop"}));
+  server.Start();
+  EXPECT_THROW(server.SetAlpnProtos({"h3"}), std::runtime_error);
+  server.Stop();
+}
+
+TEST(StatelessResetTest, ServerSendsResetForUnknownShortHeaderPacket) {
+  cppquic::QuicServer server(0);
+  server.Start();
+
+  std::mutex mtx;
+  std::vector<uint8_t> reply;
+  cppudpnet::UdpSender raw;
+  raw.Bind(0);
+  raw.SetDataHandler([&](const cppudpnet::PeerAddress &,
+                         const std::vector<uint8_t> &data) {
+    std::lock_guard<std::mutex> lock(mtx);
+    reply = data;
+  });
+  raw.Start();
+
+  // A 1-RTT packet for a connection the server does not know (e.g. after a
+  // restart): short header, 8-byte DCID, then enough bytes to be credible.
+  cppquic::ConnectionId dcid{9, 9, 8, 8, 7, 7, 6, 6};
+  std::vector<uint8_t> pkt(60);
+  cppquic::internal::SecureRandomBytes(pkt.data(), pkt.size());
+  pkt[0] = 0x40 | (pkt[0] & 0x3f);
+  std::memcpy(pkt.data() + 1, dcid.data, dcid.length);
+  raw.Send("127.0.0.1", server.GetLocalPort(), pkt);
+
+  ASSERT_TRUE(WaitFor([&]() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return !reply.empty();
+  }, std::chrono::milliseconds(2000)));
+
+  std::vector<uint8_t> got;
+  {
+    std::lock_guard<std::mutex> lock(mtx);
+    got = reply;
+  }
+  raw.Stop();
+  server.Stop();
+
+  ASSERT_GE(got.size(), 21u);
+  EXPECT_LT(got.size(), pkt.size());  // never amplifies
+  EXPECT_EQ(got[0] & 0xC0, 0x40);     // short-header form
+  uint8_t expected[16];
+  cppquic::internal::DeriveStatelessResetToken(
+      dcid, server.GetStatelessResetSecret(), expected);
+  EXPECT_EQ(std::memcmp(got.data() + got.size() - 16, expected, 16), 0);
+}
+
+TEST(PacketProtectionTest, DroppedPacketsAreNotTrackedForRetransmission) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppudpnet::PeerAddress peer{"127.0.0.1", 22222};
+  cppquic::QuicConnection conn(cid, cid, peer, false, nullptr);
+
+  // No 1-RTT keys: this PING can't be protected, so it is not sent...
+  auto ping = conn.CreatePingPacket();
+  EXPECT_TRUE(conn.SerializePacket(ping).empty());
+  // ...and must not count as in flight or come back as a "lost" packet.
+  EXPECT_EQ(conn.GetBytesInFlight(), 0u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT_TRUE(conn.GetRetransmissions(std::chrono::milliseconds(1)).empty());
+}
+
+TEST(PacketProtectionTest, HandshakePacketsNeverUseInitialKeys) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppudpnet::PeerAddress peer{"127.0.0.1", 22222};
+  cppquic::QuicConnection client(cid, cid, peer, false, nullptr);
+  cppquic::QuicConnection server(cid, cid, peer, true, nullptr, cid);
+
+  // Without Handshake keys, a Handshake packet is not sent...
+  auto hs = client.CreatePacket({cppquic::PingFrame{}}, 2);
+  EXPECT_TRUE(client.SerializePacket(hs).empty());
+
+  // ...and one protected with the public Initial keys is not accepted.
+  std::vector<uint8_t> rk, riv, rhp, wk, wiv, whp;
+  cppquic::internal::DeriveInitialKeys(cid, false, rk, riv, rhp, wk, wiv, whp);
+  cppquic::QuicPacket forged;
+  forged.packet_type = 2;
+  forged.connection_id = cid;
+  forged.source_connection_id = cid;
+  forged.packet_number = 0;
+  cppquic::CryptoFrame cf;
+  cf.data = {1, 2, 3};
+  forged.frames.push_back(cf);
+  auto bytes = forged.Serialize(&wk, &wiv, &whp);
+  ASSERT_FALSE(bytes.empty());
+  cppquic::QuicPacket out;
+  EXPECT_FALSE(server.DeserializePacket(bytes, out));
+}
+
+TEST(PacketProtectionTest, MissingOrMalformedKeysNeverYieldPlaintext) {
+  cppquic::QuicPacket pkt;
+  pkt.packet_type = 0;
+  pkt.connection_id = cppquic::ConnectionId{1, 2, 3, 4, 5, 6, 7, 8};
+  pkt.packet_number = 1;
+  pkt.frames.push_back(cppquic::PingFrame{});
+
+  std::vector<uint8_t> key(16, 1), empty, iv(12, 2), short_iv(8, 2);
+  EXPECT_TRUE(pkt.Serialize(&empty, &iv).empty());
+  EXPECT_TRUE(pkt.Serialize(&key, &empty).empty());
+  EXPECT_TRUE(pkt.Serialize(&key, nullptr).empty());
+  EXPECT_TRUE(pkt.Serialize(&key, &short_iv).empty());
+
+  auto good = pkt.Serialize(&key, &iv);
+  ASSERT_FALSE(good.empty());
+  cppquic::QuicPacket out;
+  EXPECT_FALSE(cppquic::QuicPacket::Deserialize(good, out, &empty, &iv));
+  EXPECT_FALSE(cppquic::QuicPacket::Deserialize(good, out, &key, &short_iv));
+  EXPECT_TRUE(cppquic::QuicPacket::Deserialize(good, out, &key, &iv));
+
+  std::vector<uint8_t> pt;
+  EXPECT_FALSE(cppquic::internal::DecryptData(short_iv, iv, good, pt));
+}
+
+TEST(ConnectionCloseTest, CloseDuringHandshakeUsesAvailableKeys) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppudpnet::PeerAddress peer{"127.0.0.1", 22222};
+  cppquic::QuicConnection conn(cid, cid, peer, false, nullptr);
+
+  // Only Initial keys exist: the close goes out in an Initial packet.
+  auto close = conn.CreateClosePacket(0x05, "bad stream");
+  EXPECT_EQ(close.packet_type, 1);
+  EXPECT_FALSE(conn.SerializePacket(close).empty());
+
+  // An application close is converted to APPLICATION_ERROR (RFC 9000 §10.2.3)
+  auto app = conn.CreateAppClosePacket(42, "app reason");
+  ASSERT_EQ(app.packet_type, 1);
+  const auto &f = std::get<cppquic::ConnectionCloseFrame>(app.frames[0]);
+  EXPECT_FALSE(f.is_app);
+  EXPECT_EQ(f.error_code, 0x0cu);
+  EXPECT_TRUE(f.reason.empty());
+
+  // With Handshake keys, it goes out in a Handshake packet.
+  auto ctx = conn.GetCryptoContext();
+  ctx->handshake_write_key = std::vector<uint8_t>(16, 3);
+  ctx->handshake_write_iv = std::vector<uint8_t>(12, 4);
+  ctx->handshake_write_hp = std::vector<uint8_t>(16, 5);
+  EXPECT_EQ(conn.CreateClosePacket(0x05).packet_type, 2);
+
+  // With 1-RTT keys, a normal 1-RTT close (application close kept as is).
+  ctx->write_key = std::vector<uint8_t>(16, 6);
+  ctx->write_iv = std::vector<uint8_t>(12, 7);
+  ctx->write_hp = std::vector<uint8_t>(16, 8);
+  auto app1 = conn.CreateAppClosePacket(42, "app reason");
+  EXPECT_EQ(app1.packet_type, 0);
+  EXPECT_TRUE(std::get<cppquic::ConnectionCloseFrame>(app1.frames[0]).is_app);
+}
+
+TEST(StreamValidationTest, LocallyInitiatedStreamMustBeOpened) {
+  cppquic::ConnectionId cid{1, 2, 3, 4, 5, 6, 7, 8};
+  cppudpnet::PeerAddress peer{"127.0.0.1", 22222};
+  cppquic::QuicConnection server(cid, cid, peer, true, nullptr);
+  uint64_t code = 0;
+  std::string reason;
+
+  // Stream 1 is server-initiated bidirectional and has not been opened.
+  cppquic::StreamFrame f;
+  f.stream_id = 1;
+  f.data = {'x'};
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(f, code, reason), nullptr);
+  EXPECT_EQ(code, cppquic::QuicConnection::kStreamStateError);
+
+  // Once opened, the peer may send on it.
+  uint64_t id = server.AllocateStreamId(true);
+  ASSERT_EQ(id, 1u);
+  server.GetOrCreateStream(id);
+  EXPECT_NE(server.ValidateIncomingStreamFrame(f, code, reason), nullptr);
+  EXPECT_EQ(code, 0u);
+
+  // Stream 5 (sequence 1) is still unopened.
+  f.stream_id = 5;
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(f, code, reason), nullptr);
+  EXPECT_EQ(code, cppquic::QuicConnection::kStreamStateError);
+
+  // A stream created directly by ID (as QuicServer::SendOnStream does)
+  // counts as opened even though no sequence number was allocated.
+  f.stream_id = 9;
+  server.GetOrCreateStream(9);
+  EXPECT_NE(server.ValidateIncomingStreamFrame(f, code, reason), nullptr);
+  EXPECT_EQ(code, 0u);
+
+  // Late data for an opened stream that was closed and cleaned up is ignored
+  // without closing the connection, and the stream is not re-created.
+  server.GetStream(1)->SetState(cppquic::StreamState::Closed);
+  server.CleanupClosedStreams();
+  ASSERT_EQ(server.GetStream(1), nullptr);
+  f.stream_id = 1;
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(f, code, reason), nullptr);
+  EXPECT_EQ(code, 0u);
+  EXPECT_EQ(server.GetStream(1), nullptr);
+
+  // The same holds for the stream created by ID, and its ID is not reused.
+  server.GetStream(9)->SetState(cppquic::StreamState::Closed);
+  server.CleanupClosedStreams();
+  f.stream_id = 9;
+  EXPECT_EQ(server.ValidateIncomingStreamFrame(f, code, reason), nullptr);
+  EXPECT_EQ(code, 0u);
+  EXPECT_EQ(server.AllocateStreamId(true), 13u);
+}
+
+TEST(StatelessResetTest, MalformedTokenParameterIsRejected) {
+  std::vector<uint8_t> buf;
+  cppquic::internal::WriteVarInt(buf, 0x02);
+  cppquic::internal::WriteVarInt(buf, 15);
+  buf.insert(buf.end(), 15, 0xAB);
+  cppquic::QuicTransportParameters tp;
+  EXPECT_FALSE(cppquic::ParseTransportParameters(buf.data(), buf.size(), tp));
+
+  std::vector<uint8_t> ok;
+  cppquic::internal::WriteVarInt(ok, 0x02);
+  cppquic::internal::WriteVarInt(ok, 16);
+  ok.insert(ok.end(), 16, 0xCD);
+  cppquic::QuicTransportParameters tp2;
+  ASSERT_TRUE(cppquic::ParseTransportParameters(ok.data(), ok.size(), tp2));
+  EXPECT_TRUE(tp2.has_stateless_reset_token);
+  EXPECT_EQ(tp2.stateless_reset_token[0], 0xCD);
+}
+
+TEST(StatelessResetTest, ClientClosesWhenRestartedServerResets) {
+  auto server = std::make_unique<cppquic::QuicServer>(0);
+  server->Start();
+  uint16_t port = server->GetLocalPort();
+  std::vector<uint8_t> secret = server->GetStatelessResetSecret();
+
+  cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);
+  client.Start();
+  ASSERT_TRUE(client.Connect("127.0.0.1", port, 3000));
+
+  // "Crash" and restart the server on the same port with the same secret: it
+  // no longer knows the connection, so it answers with a stateless reset.
+  server->Stop();
+  server.reset();
+  cppquic::QuicServer restarted(port);
+  restarted.SetStatelessResetSecret(secret);
+  try {
+    restarted.Start();
+  } catch (const std::exception &e) {
+    // Another process grabbed the freed ephemeral port in between.
+    client.Stop();
+    GTEST_SKIP() << "Could not re-bind port " << port << ": " << e.what();
+  }
+
+  // Pad the payload so the client's 1-RTT packet is large enough to be reset.
+  uint64_t sid = client.OpenStream(true);
+  client.SendOnStream(sid, std::string(100, 'x'));
+  EXPECT_TRUE(WaitFor([&]() {
+    return client.GetConnectionState() == cppquic::ConnectionState::Closed;
+  }, std::chrono::milliseconds(3000)));
+  client.Stop();
+  restarted.Stop();
 }

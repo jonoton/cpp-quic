@@ -16,7 +16,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <random>
+#include <climits>
+#include <stdexcept>
 #include <set>
 #include <string>
 #include <thread>
@@ -108,6 +109,18 @@ enum class SelfSignedCertType {
 
 namespace internal {
 
+/**
+ * @brief Fills a buffer with cryptographically secure random bytes.
+ * @throws std::runtime_error if the TLS library's CSPRNG fails.
+ */
+inline void SecureRandomBytes(uint8_t *out, size_t len) {
+  if (len == 0) return;
+  if (len > static_cast<size_t>(INT_MAX) ||
+      RAND_bytes(out, static_cast<int>(len)) != 1) {
+    throw std::runtime_error("RAND_bytes failed to generate random bytes");
+  }
+}
+
 inline std::mutex &GetLoggerMutex() {
   static std::mutex mtx;
   return mtx;
@@ -132,6 +145,10 @@ inline bool EncryptData(const std::vector<uint8_t> &key,
                         const std::vector<uint8_t> &plaintext,
                         std::vector<uint8_t> &ciphertext_out,
                         const std::vector<uint8_t> &aad = {}) {
+  // AES-128-GCM / AES-256-GCM with a 96-bit nonce only; anything else would
+  // make OpenSSL read past the end of the key or IV.
+  if ((key.size() != 16 && key.size() != 32) || iv.size() != 12) return false;
+
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (!ctx) return false;
 
@@ -192,6 +209,7 @@ inline bool DecryptData(const std::vector<uint8_t> &key,
                         std::vector<uint8_t> &plaintext_out,
                         const std::vector<uint8_t> &aad = {}) {
   if (ciphertext_with_tag.size() < 16) return false;
+  if ((key.size() != 16 && key.size() != 32) || iv.size() != 12) return false;
 
   int ciphertext_len = ciphertext_with_tag.size() - 16;
   void *tag_ptr =
@@ -661,20 +679,12 @@ inline uint64_t DecodePacketNumber(uint64_t largest_pn, uint64_t truncated_pn,
 }
 
 inline ConnectionId GenerateConnectionId(uint8_t length = 8) {
-  static std::mutex mtx;
-  static std::random_device rd;
-  static std::mt19937_64 gen(rd());
-  std::lock_guard<std::mutex> lock(mtx);
   ConnectionId id;
   id.length = (length >= 1 && length <= 20) ? length : 8;
-  for (size_t i = 0; i < id.length; i += 8) {
-    uint64_t val = gen();
-    while (val == 0) {
-      val = gen();
-    }
-    size_t chunk = std::min<size_t>(8, id.length - i);
-    std::memcpy(id.data + i, &val, chunk);
-  }
+  // An all-zero ID is used as an "unset" sentinel, so never return one.
+  do {
+    SecureRandomBytes(id.data, id.length);
+  } while (id.IsZero());
   return id;
 }
 
@@ -914,6 +924,17 @@ struct PathResponseFrame {
  * @brief A HANDSHAKE_DONE frame signals handshake completion.
  */
 struct HandshakeDoneFrame {};
+
+namespace internal {
+/**
+ * @brief Best reconstruction of a received STREAM frame's type byte
+ * (0x08-0x0f) for CONNECTION_CLOSE: OFF when the offset is non-zero, LEN,
+ * and FIN. The exact type byte is not kept after parsing.
+ */
+inline uint64_t StreamFrameWireType(const StreamFrame &f) {
+  return 0x08 | (f.offset != 0 ? 0x04 : 0x00) | 0x02 | (f.fin ? 0x01 : 0x00);
+}
+}  // namespace internal
 
 /**
  * @brief A variant type encompassing all QUIC frame types.
@@ -1429,8 +1450,10 @@ struct QuicTransportParameters {
   uint64_t ack_delay_exponent = 3;
   uint64_t max_ack_delay = 25;
   uint64_t active_connection_id_limit = 2;
+  uint8_t stateless_reset_token[16] = {};
 
   bool has_initial_max_data = false;
+  bool has_stateless_reset_token = false;
   bool has_initial_max_stream_data_bidi_local = false;
   bool has_initial_max_stream_data_bidi_remote = false;
   bool has_initial_max_stream_data_uni = false;
@@ -1460,6 +1483,11 @@ inline bool ParseTransportParameters(const uint8_t *buf, size_t len,
     switch (param_id) {
       case 0x01:
         read_varint_val(params.max_idle_timeout);
+        break;
+      case 0x02:
+        if (param_len != 16) return false;  // malformed parameter
+        std::memcpy(params.stateless_reset_token, buf + val_start, 16);
+        params.has_stateless_reset_token = true;
         break;
       case 0x03:
         read_varint_val(params.max_udp_payload_size);
@@ -1578,46 +1606,9 @@ inline void DeriveInitialKeys(const ConnectionId &dest_conn_id, bool is_server,
           " derived initial keys successfully.");
 }
 
-inline void DeriveZeroRTTKeys(const ConnectionId &dest_conn_id, bool is_server,
-                              std::vector<uint8_t> &read_key,
-                              std::vector<uint8_t> &read_iv,
-                              std::vector<uint8_t> &write_key,
-                              std::vector<uint8_t> &write_iv) {
-  const std::vector<uint8_t> salt = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
-                                     0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-                                     0xee, 0xff, 0x00, 0x11, 0x22, 0x33};
-  std::vector<uint8_t> dest_conn_id_bytes(
-      dest_conn_id.data, dest_conn_id.data + dest_conn_id.length);
-  std::vector<uint8_t> initial_secret = HKDF_Extract(salt, dest_conn_id_bytes);
-  std::vector<uint8_t> client_early =
-      HKDF_Expand_Label(initial_secret, "client early", {}, 32);
-  std::vector<uint8_t> server_early =
-      HKDF_Expand_Label(initial_secret, "server early", {}, 32);
-
-  if (is_server) {
-    read_key = HKDF_Expand_Label(client_early, "quic key", {}, 16);
-    read_iv = HKDF_Expand_Label(client_early, "quic iv", {}, 12);
-    write_key = HKDF_Expand_Label(server_early, "quic key", {}, 16);
-    write_iv = HKDF_Expand_Label(server_early, "quic iv", {}, 12);
-  } else {
-    read_key = HKDF_Expand_Label(server_early, "quic key", {}, 16);
-    read_iv = HKDF_Expand_Label(server_early, "quic iv", {}, 12);
-    write_key = HKDF_Expand_Label(client_early, "quic key", {}, 16);
-    write_iv = HKDF_Expand_Label(client_early, "quic iv", {}, 12);
-  }
-}
-
 inline std::vector<uint8_t> GenerateRandomBytes(size_t len) {
-  static std::mutex mtx;
-  static std::random_device rd;
-  static std::mt19937_64 gen(rd());
-  std::lock_guard<std::mutex> lock(mtx);
   std::vector<uint8_t> res(len);
-  for (size_t i = 0; i < len; i += 8) {
-    uint64_t val = gen();
-    size_t chunk = std::min<size_t>(8, len - i);
-    std::memcpy(res.data() + i, &val, chunk);
-  }
+  SecureRandomBytes(res.data(), len);
   return res;
 }
 
@@ -1720,8 +1711,15 @@ struct QuicPacket {
       internal::WriteUint32(buf, static_cast<uint32_t>(packet_number));
     }
 
+    // Null key and IV mean an unprotected packet (low-level/testing use).
+    // If either is given, protection is required: never emit plaintext.
+    if ((key || iv) && (!key || !iv || key->empty() || iv->empty())) {
+      internal::Log(LogSeverity::Error, "QuicPacket",
+                    "Missing packet protection key or IV; dropping packet");
+      return {};
+    }
     std::vector<uint8_t> final_payload;
-    if (key && iv && !key->empty() && !iv->empty()) {
+    if (key && iv) {
       std::vector<uint8_t> pkt_iv = *iv;
       for (size_t i = 0; i < 8 && i < pkt_iv.size(); ++i) {
         pkt_iv[pkt_iv.size() - 1 - i] ^= (packet_number >> (i * 8)) & 0xFF;
@@ -1732,8 +1730,9 @@ struct QuicPacket {
       } else {
         internal::Log(
             LogSeverity::Error, "QuicPacket",
-            "Encryption failed for packet type " + std::to_string(packet_type));
-        final_payload = std::move(payload);  // fallback
+            "Encryption failed for packet type " + std::to_string(packet_type) +
+                "; dropping packet");
+        return {};
       }
     } else {
       final_payload = std::move(payload);
@@ -2027,7 +2026,10 @@ struct QuicPacket {
       offset += payload_len;
 
       std::vector<uint8_t> plaintext;
-      if (key && iv && !key->empty() && !iv->empty()) {
+      if ((key || iv) && (!key || !iv || key->empty() || iv->empty())) {
+        return false;  // protection expected but no usable key
+      }
+      if (key && iv) {
         std::vector<uint8_t> pkt_iv = *iv;
         for (size_t i = 0; i < 8 && i < pkt_iv.size(); ++i) {
           pkt_iv[pkt_iv.size() - 1 - i] ^=
@@ -2079,7 +2081,10 @@ struct QuicPacket {
       offset = len;
 
       std::vector<uint8_t> plaintext;
-      if (key && iv && !key->empty() && !iv->empty()) {
+      if ((key || iv) && (!key || !iv || key->empty() || iv->empty())) {
+        return false;  // protection expected but no usable key
+      }
+      if (key && iv) {
         std::vector<uint8_t> pkt_iv = *iv;
         for (size_t i = 0; i < 8 && i < pkt_iv.size(); ++i) {
           pkt_iv[pkt_iv.size() - 1 - i] ^=
@@ -3017,12 +3022,6 @@ struct QuicCryptoContext {
   uint64_t key_update_min_sent_pn = 0;
   uint64_t key_update_count = 0;
 
-  // 0-RTT keys
-  std::vector<uint8_t> zerortt_read_key;
-  std::vector<uint8_t> zerortt_read_iv;
-  std::vector<uint8_t> zerortt_write_key;
-  std::vector<uint8_t> zerortt_write_iv;
-
   QuicCryptoContext() = default;
   ~QuicCryptoContext() {
     if (ssl) SSL_free(ssl);
@@ -3115,10 +3114,6 @@ class QuicConnection {
         crypto_ctx_->initial_read_iv, crypto_ctx_->initial_read_hp,
         crypto_ctx_->initial_write_key, crypto_ctx_->initial_write_iv,
         crypto_ctx_->initial_write_hp);
-    internal::DeriveZeroRTTKeys(
-        initial_id, is_server, crypto_ctx_->zerortt_read_key,
-        crypto_ctx_->zerortt_read_iv, crypto_ctx_->zerortt_write_key,
-        crypto_ctx_->zerortt_write_iv);
     congestion_controller_ = CreateCongestionController(
         profile.cc_algorithm, profile.max_datagram_size, profile.max_cwnd);
   }
@@ -3308,9 +3303,8 @@ class QuicConnection {
     std::lock_guard<std::mutex> lock(mtx_);
     path_validated_ = false;
     candidate_peer_ = new_peer;
-    for (int i = 0; i < 8; ++i) {
-      pending_challenge_[i] = static_cast<uint8_t>(std::rand() & 0xFF);
-    }
+    // RFC 9000 §8.2.1: PATH_CHALLENGE data must be unpredictable.
+    internal::SecureRandomBytes(pending_challenge_, 8);
     challenge_pending_ = true;
 
     PathChallengeFrame challenge;
@@ -3412,6 +3406,18 @@ class QuicConnection {
   }
 
   /**
+   * @brief Atomically moves the connection to Closed.
+   * @return True for the caller that performed the transition, false if the
+   * connection was already closed.
+   */
+  bool TransitionToClosed() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (state_ == ConnectionState::Closed) return false;
+    state_ = ConnectionState::Closed;
+    return true;
+  }
+
+  /**
    * @brief Gets or creates a stream by ID.
    */
   std::shared_ptr<QuicStream> GetOrCreateStream(uint64_t stream_id) {
@@ -3454,6 +3460,14 @@ class QuicConnection {
     stream->SetMaxSendOffset(init_send_limit);
     if (peer_initiated && !bidi) {
       stream->SetState(StreamState::HalfClosedLocal);
+    }
+    if (locally_initiated) {
+      // A local stream created directly by ID (e.g. QuicServer::SendOnStream)
+      // counts as opened: advance the sequence so AllocateStreamId never
+      // reuses it and late peer data after cleanup is recognised.
+      uint64_t &next_seq =
+          bidi ? next_stream_bidi_sequence_ : next_stream_uni_sequence_;
+      next_seq = std::max(next_seq, (stream_id >> 2) + 1);
     }
     streams_[stream_id] = stream;
     total_streams_opened_++;
@@ -3592,29 +3606,36 @@ class QuicConnection {
         write_iv = &crypto_ctx_->initial_write_iv;
         write_hp = &crypto_ctx_->initial_write_hp;
       } else if (pkt.packet_type == 2) {
-        write_key = crypto_ctx_->handshake_write_key.empty()
-                        ? &crypto_ctx_->initial_write_key
-                        : &crypto_ctx_->handshake_write_key;
-        write_iv = crypto_ctx_->handshake_write_iv.empty()
-                       ? &crypto_ctx_->initial_write_iv
-                       : &crypto_ctx_->handshake_write_iv;
-        write_hp = crypto_ctx_->handshake_write_hp.empty()
-                       ? &crypto_ctx_->initial_write_hp
-                       : &crypto_ctx_->handshake_write_hp;
-      } else if (pkt.packet_type == 3) {
-        write_key = &crypto_ctx_->zerortt_write_key;
-        write_iv = &crypto_ctx_->zerortt_write_iv;
-        write_hp = &crypto_ctx_->initial_write_hp;
-      } else {
-        if (!crypto_ctx_->write_key.empty()) {
-          write_key = &crypto_ctx_->write_key;
-          write_iv = &crypto_ctx_->write_iv;
-          write_hp = &crypto_ctx_->write_hp;
-        } else {
-          write_key = &crypto_ctx_->initial_write_key;
-          write_iv = &crypto_ctx_->initial_write_iv;
-          write_hp = &crypto_ctx_->initial_write_hp;
+        if (crypto_ctx_->handshake_write_key.empty()) {
+          // Initial keys are public; never use them for Handshake packets.
+          internal::Log(LogSeverity::Error, "QuicConnection",
+                        "Refusing to send Handshake packet before Handshake "
+                        "keys exist");
+          sent_packets_.erase(pkt.packet_number);
+          return {};
         }
+        write_key = &crypto_ctx_->handshake_write_key;
+        write_iv = &crypto_ctx_->handshake_write_iv;
+        write_hp = &crypto_ctx_->handshake_write_hp;
+      } else if (pkt.packet_type == 3) {
+        // 0-RTT requires keys from TLS session resumption, which is not
+        // supported. Never send early data under guessable keys.
+        internal::Log(LogSeverity::Error, "QuicConnection",
+                      "Refusing to send 0-RTT packet: 0-RTT is not supported");
+        sent_packets_.erase(pkt.packet_number);
+        return {};
+      } else {
+        if (crypto_ctx_->write_key.empty()) {
+          // 1-RTT keys are not available yet. Initial keys are derived from
+          // public values, so using them here would expose the payload.
+          internal::Log(LogSeverity::Error, "QuicConnection",
+                        "Refusing to send 1-RTT packet before 1-RTT keys exist");
+          sent_packets_.erase(pkt.packet_number);
+          return {};
+        }
+        write_key = &crypto_ctx_->write_key;
+        write_iv = &crypto_ctx_->write_iv;
+        write_hp = &crypto_ctx_->write_hp;
       }
     }
     QuicPacket effective_pkt = pkt;
@@ -3626,6 +3647,11 @@ class QuicConnection {
       }
     }
     auto bytes = effective_pkt.Serialize(write_key, write_iv, write_hp);
+    if (bytes.empty()) {
+      // Never sent: don't track it for loss detection or congestion control.
+      sent_packets_.erase(pkt.packet_number);
+      return bytes;
+    }
 
     auto it = sent_packets_.find(pkt.packet_number);
     if (it != sent_packets_.end()) {
@@ -3671,17 +3697,15 @@ class QuicConnection {
         read_iv = &crypto_ctx_->initial_read_iv;
         read_hp = &crypto_ctx_->initial_read_hp;
       } else if (packet_type == 2) {
-        bool hs_empty = crypto_ctx_->handshake_read_key.empty();
-        read_key = hs_empty ? &crypto_ctx_->initial_read_key
-                            : &crypto_ctx_->handshake_read_key;
-        read_iv = hs_empty ? &crypto_ctx_->initial_read_iv
-                           : &crypto_ctx_->handshake_read_iv;
-        read_hp = hs_empty ? &crypto_ctx_->initial_read_hp
-                           : &crypto_ctx_->handshake_read_hp;
+        // Handshake packets are only accepted under Handshake keys; Initial
+        // keys are public, so accepting them would allow injection.
+        if (crypto_ctx_->handshake_read_key.empty()) return false;
+        read_key = &crypto_ctx_->handshake_read_key;
+        read_iv = &crypto_ctx_->handshake_read_iv;
+        read_hp = &crypto_ctx_->handshake_read_hp;
       } else if (packet_type == 3) {
-        read_key = &crypto_ctx_->zerortt_read_key;
-        read_iv = &crypto_ctx_->zerortt_read_iv;
-        read_hp = &crypto_ctx_->initial_read_hp;
+        // 0-RTT is not supported (RFC 9001 §4.6.2): discard early data.
+        return false;
       } else {
         if (!crypto_ctx_->read_key.empty()) {
           read_key = &crypto_ctx_->read_key;
@@ -4199,15 +4223,31 @@ class QuicConnection {
                                const std::string &reason = "",
                                bool is_app = false,
                                uint64_t frame_type = 0) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    // Send at the highest encryption level we have keys for (RFC 9000
+    // §10.2.3), so a close during the handshake still reaches the peer.
+    uint8_t packet_type = 0;
+    if (crypto_ctx_ && crypto_ctx_->write_key.empty()) {
+      packet_type = crypto_ctx_->handshake_write_key.empty() ? 1 : 2;
+    }
+
     ConnectionCloseFrame close_frame;
     close_frame.error_code = error_code;
     close_frame.reason = reason;
     close_frame.is_app = is_app;
     close_frame.frame_type = frame_type;
+    if (packet_type != 0 && is_app) {
+      // An application close must not be sent in Initial or Handshake
+      // packets; send APPLICATION_ERROR (0x0c) without the reason instead.
+      close_frame.is_app = false;
+      close_frame.error_code = 0x0c;
+      close_frame.reason.clear();
+      close_frame.frame_type = 0;
+    }
 
     std::vector<QuicFrame> frames;
     frames.push_back(std::move(close_frame));
-    return CreatePacket(std::move(frames));
+    return CreatePacketLocked(std::move(frames), packet_type);
   }
 
   QuicPacket CreateAppClosePacket(uint64_t error_code,
@@ -4366,6 +4406,7 @@ class QuicConnection {
    * @param bytes Bytes count to add.
    */
   void AddBytesSent(uint64_t bytes) {
+    if (bytes == 0) return;  // packet was dropped, nothing was sent
     std::lock_guard<std::mutex> lock(mtx_);
     bytes_sent_ += bytes;
     packets_sent_++;
@@ -4490,6 +4531,11 @@ class QuicConnection {
                                   std::vector<QuicFrame> &out_frames) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (pending_packets_.empty()) {
+      return false;
+    }
+    // Queued frames go out in 1-RTT packets; keep them queued until the
+    // handshake has produced 1-RTT write keys.
+    if (crypto_ctx_ && crypto_ctx_->write_key.empty()) {
       return false;
     }
     if (congestion_controller_ &&
@@ -4771,6 +4817,11 @@ class QuicConnection {
     peer_transport_params_ = tp;
     peer_transport_params_received_ = true;
 
+    if (tp.has_stateless_reset_token && !is_server_) {
+      std::memcpy(peer_stateless_reset_token_, tp.stateless_reset_token, 16);
+      has_peer_stateless_reset_token_ = true;
+    }
+
     if (tp.has_initial_max_data) {
       max_send_data_ = tp.initial_max_data;
     }
@@ -4835,7 +4886,164 @@ class QuicConnection {
     return peer_max_streams_uni_;
   }
 
+  /**
+   * @brief Applies a MAX_STREAMS frame from the peer (RFC 9000 §19.11).
+   * Limits only ever increase.
+   * @return False if the value exceeds 2^60 (FRAME_ENCODING_ERROR).
+   */
+  bool OnMaxStreams(const MaxStreamsFrame &frame) {
+    if (frame.max_streams > (UINT64_C(1) << 60)) return false;
+    std::lock_guard<std::mutex> lock(mtx_);
+    uint64_t &limit =
+        frame.unidirectional ? peer_max_streams_uni_ : peer_max_streams_bidi_;
+    limit = std::max(limit, frame.max_streams);
+    return true;
+  }
+
+  /**
+   * @brief Derives this endpoint's stateless reset token for its local
+   * connection ID from a private secret, and advertises it in the transport
+   * parameters (servers only, RFC 9000 §10.3 / §18.2). Call before the
+   * handshake starts.
+   */
+  void SetLocalStatelessResetSecret(const std::vector<uint8_t> &secret) {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      internal::DeriveStatelessResetToken(local_connection_id_, secret,
+                                          local_stateless_reset_token_);
+      has_local_stateless_reset_token_ = true;
+    }
+    if (crypto_ctx_ && crypto_ctx_->ssl) {
+      internal::SetQuicTransportParams(crypto_ctx_->ssl);
+    }
+  }
+
+  /**
+   * @brief Copies the local stateless reset token, if one has been set.
+   */
+  bool GetLocalStatelessResetToken(uint8_t out[16]) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!has_local_stateless_reset_token_) return false;
+    std::memcpy(out, local_stateless_reset_token_, 16);
+    return true;
+  }
+
+  /**
+   * @brief Sets the stateless reset token the peer will use. Normally learned
+   * from the peer's stateless_reset_token transport parameter.
+   */
+  void SetPeerStatelessResetToken(const uint8_t token[16]) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    std::memcpy(peer_stateless_reset_token_, token, 16);
+    has_peer_stateless_reset_token_ = true;
+  }
+
+  /**
+   * @brief Returns true if the datagram ends with the peer's stateless reset
+   * token. Always false if the peer never provided a token.
+   */
+  bool IsStatelessReset(const std::vector<uint8_t> &data) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!has_peer_stateless_reset_token_ || data.size() < 21) return false;
+    return CRYPTO_memcmp(data.data() + data.size() - 16,
+                         peer_stateless_reset_token_, 16) == 0;
+  }
+
+  /// RFC 9000 §20.1 transport error codes used by stream frame validation.
+  static constexpr uint64_t kFlowControlError = 0x03;
+  static constexpr uint64_t kStreamLimitError = 0x04;
+  static constexpr uint64_t kStreamStateError = 0x05;
+  static constexpr uint64_t kFrameEncodingError = 0x07;
+  static constexpr uint64_t kProtocolViolation = 0x0a;
+
+  /**
+   * @brief Validates an incoming STREAM frame and returns its stream.
+   *
+   * Checks stream directionality, the local stream limit, and stream- and
+   * connection-level flow control (RFC 9000 §4.1, §4.6, §19.8). On success,
+   * connection-level received bytes are accounted for.
+   *
+   * @param frame The received STREAM frame.
+   * @param error_code Set to a transport error code if the frame violates
+   * the protocol; the caller must then close the connection.
+   * @param reason Set to a human-readable reason on error.
+   * @return The target stream, or nullptr on error.
+   */
+  std::shared_ptr<QuicStream> ValidateIncomingStreamFrame(
+      const StreamFrame &frame, uint64_t &error_code, std::string &reason) {
+    error_code = 0;
+    reason.clear();
+
+    bool is_client_init = IsClientInitiated(frame.stream_id);
+    bool peer_initiated = is_server_ ? is_client_init : !is_client_init;
+    if (!peer_initiated && !IsBidirectional(frame.stream_id)) {
+      error_code = kStreamStateError;
+      reason = "STREAM frame on locally initiated unidirectional stream";
+      return nullptr;
+    }
+
+    // A peer can never create a locally initiated stream. Look it up once
+    // under the lock and use that object, so a concurrent cleanup can't make
+    // us re-create it.
+    std::shared_ptr<QuicStream> local_stream;
+    if (!peer_initiated) {
+      bool allocated = false;
+      {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto it = streams_.find(frame.stream_id);
+        if (it != streams_.end()) local_stream = it->second;
+        allocated = (frame.stream_id >> 2) < next_stream_bidi_sequence_;
+      }
+      if (!local_stream) {
+        if (allocated) {
+          return nullptr;  // closed and cleaned up already: ignore late data
+        }
+        // RFC 9000 §19.8: a stream we have not opened yet.
+        error_code = kStreamStateError;
+        reason = "STREAM frame for a locally initiated stream not yet opened";
+        return nullptr;
+      }
+    }
+
+    constexpr uint64_t kMaxStreamOffset = (UINT64_C(1) << 62) - 1;
+    if (frame.offset > kMaxStreamOffset ||
+        frame.data.size() > kMaxStreamOffset - frame.offset) {
+      error_code = kFlowControlError;
+      reason = "STREAM frame offset exceeds 2^62-1";
+      return nullptr;
+    }
+    uint64_t frame_end = frame.offset + frame.data.size();
+
+    auto stream = local_stream ? local_stream : GetOrCreateStream(frame.stream_id);
+    if (!stream) {
+      error_code = kStreamLimitError;
+      reason = "Peer exceeded the advertised stream limit";
+      return nullptr;
+    }
+
+    if (frame_end > stream->GetMaxRecvOffset()) {
+      error_code = kFlowControlError;
+      reason = "Stream-level flow control limit exceeded";
+      return nullptr;
+    }
+
+    uint64_t stream_max = stream->GetMaxObservedOffset();
+    if (frame_end > stream_max) {
+      if (!CheckAndAddStreamBytesReceived(frame_end - stream_max)) {
+        error_code = kFlowControlError;
+        reason = "Connection-level flow control limit exceeded";
+        return nullptr;
+      }
+      stream->SetMaxObservedOffset(frame_end);
+    }
+    return stream;
+  }
+
  private:
+  uint8_t local_stateless_reset_token_[16] = {};
+  bool has_local_stateless_reset_token_ = false;
+  uint8_t peer_stateless_reset_token_[16] = {};
+  bool has_peer_stateless_reset_token_ = false;
   QuicTransportParameters peer_transport_params_;
   bool peer_transport_params_received_ = false;
   uint64_t peer_max_streams_bidi_ = 100;
@@ -5034,6 +5242,14 @@ inline void SetQuicTransportParams(SSL *ssl) {
   params.insert(params.end(), local_cid.data,
                 local_cid.data + local_cid.length);
 
+  // 2b. stateless_reset_token (0x02): server only (RFC 9000 §18.2)
+  uint8_t reset_token[16];
+  if (conn->IsServer() && conn->GetLocalStatelessResetToken(reset_token)) {
+    WriteVarInt(params, 0x02);
+    WriteVarInt(params, 16);
+    params.insert(params.end(), reset_token, reset_token + 16);
+  }
+
   // 3. standard parameters
   const auto &p = conn->GetProfile();
   write_param(params, 0x03, p.max_datagram_size);
@@ -5123,7 +5339,15 @@ class QuicServer {
    * @brief Sets the ALPN protocols list.
    * @param protos List of ALPN protocol strings.
    */
+  /**
+   * @throws std::runtime_error if called after Start(): handshakes in
+   * progress read the protocol list without a lock.
+   */
   void SetAlpnProtos(const std::vector<std::string> &protos) {
+    if (running_.load()) {
+      throw std::runtime_error(
+          "QuicServer::SetAlpnProtos must be called before Start()");
+    }
     alpn_protos_ = protos;
     alpn_wire_ = internal::SerializeAlpnProtos(protos);
     SSL_CTX_set_alpn_select_cb(ssl_ctx_, internal::QuicAlpnSelectCallback,
@@ -5398,7 +5622,7 @@ class QuicServer {
       if (!conn->IsPathValidated() && conn->IsChallengePending()) {
         dest = conn->GetCandidatePeer();
       }
-      listener_.Send(dest, bytes);
+      if (!bytes.empty()) listener_.Send(dest, bytes);
       burst_count++;
       const auto &profile = conn->GetProfile();
       if (profile.pacing_burst_packets > 0 && profile.pacing_delay_us > 0 &&
@@ -5487,7 +5711,7 @@ class QuicServer {
       auto ping_pkt = conn->CreatePingPacket();
       auto bytes = conn->SerializePacket(ping_pkt);
       conn->AddBytesSent(bytes.size());
-      listener_.Send(conn->GetPeer(), bytes);
+      if (!bytes.empty()) listener_.Send(conn->GetPeer(), bytes);
     }
     return true;
   }
@@ -5498,6 +5722,10 @@ class QuicServer {
     ConnectionId conn_id;
     std::shared_ptr<QuicConnection> conn;
     bool is_short = !data.empty() && !(data[0] & 0x80);
+    // Only an Initial packet can create a connection.
+    bool is_long_initial =
+        !data.empty() && (data[0] & 0x80) && ((data[0] >> 4) & 0x03) == 0;
+    bool reserved_dcid = false;
 
     {
       std::lock_guard<std::mutex> lock(connections_mtx_);
@@ -5532,9 +5760,10 @@ class QuicServer {
             if (it != dcid_to_conn_.end()) {
               conn = it->second;  // may be nullptr (in-progress guard)
               if (!conn) return;  // duplicate Initial, discard
-            } else {
+            } else if (is_long_initial) {
               // First time we see this DCID — reserve it to prevent races
               dcid_to_conn_[conn_id] = nullptr;
+              reserved_dcid = true;
             }
           }
         }
@@ -5542,12 +5771,35 @@ class QuicServer {
     }
 
     if (is_short && !conn) {
-      return;
+      // Unknown connection: the DCID is one we issued, so it is
+      // local_cid_len_ bytes long. Fall through to the stateless reset path.
+      if (data.size() < 1u + local_cid_len_) return;
+      conn_id.length = local_cid_len_;
+      std::memcpy(conn_id.data, data.data() + 1, local_cid_len_);
     }
     if (!is_short && conn_id.IsZero() &&
         !QuicPacket::PeekConnectionId(data, conn_id, local_cid_len_)) {
       return;
     }
+
+    // Drops the in-progress placeholder reserved above when this datagram
+    // does not end up creating a connection (on every exit path, including
+    // exceptions), so rejected Initials cannot grow dcid_to_conn_ without
+    // bound or block a later valid Initial with the same DCID.
+    struct DcidReservationGuard {
+      QuicServer *server;
+      const ConnectionId &id;
+      const std::shared_ptr<QuicConnection> &created;
+      bool active;
+      ~DcidReservationGuard() {
+        if (!active || created) return;
+        std::lock_guard<std::mutex> lock(server->connections_mtx_);
+        auto it = server->dcid_to_conn_.find(id);
+        if (it != server->dcid_to_conn_.end() && !it->second) {
+          server->dcid_to_conn_.erase(it);
+        }
+      }
+    } dcid_guard{this, conn_id, conn, reserved_dcid};
 
     QuicPacket pkt;
     bool packet_recorded = false;
@@ -5575,11 +5827,19 @@ class QuicServer {
           return;
         }
 
-        auto now = std::chrono::steady_clock::now();
-        if (now - last_stateless_reset_time_ < std::chrono::milliseconds(20)) {
-          return;
+        {
+          // Datagrams can be handled on several worker threads at once.
+          std::lock_guard<std::mutex> lock(stateless_reset_mtx_);
+          auto now = std::chrono::steady_clock::now();
+          // (time_point::min() would overflow `now - last`, so "never sent"
+          // is tracked with a flag.)
+          if (stateless_reset_sent_ &&
+              now - last_stateless_reset_time_ < std::chrono::milliseconds(20)) {
+            return;
+          }
+          stateless_reset_sent_ = true;
+          last_stateless_reset_time_ = now;
         }
-        last_stateless_reset_time_ = now;
 
         uint8_t token[16];
         internal::DeriveStatelessResetToken(conn_id, stateless_reset_secret_,
@@ -5591,10 +5851,9 @@ class QuicServer {
         }
 
         std::vector<uint8_t> reset_pkt(reset_len);
-        reset_pkt[0] = 0x43;
-        for (size_t i = 1; i < reset_len - 16; ++i) {
-          reset_pkt[i] = static_cast<uint8_t>(std::rand() & 0xFF);
-        }
+        internal::SecureRandomBytes(reset_pkt.data(), reset_len - 16);
+        // Short header form: fixed bit set, header-form bit clear, random rest
+        reset_pkt[0] = static_cast<uint8_t>(0x40 | (reset_pkt[0] & 0x3f));
         std::memcpy(reset_pkt.data() + reset_len - 16, token, 16);
 
         listener_.Send(peer, reset_pkt);
@@ -5639,7 +5898,7 @@ class QuicServer {
                 for (const auto &p_out : pkts) {
                   auto bytes = conn->SerializePacket(p_out);
                   conn->AddBytesSent(bytes.size());
-                  listener_.Send(peer, bytes);
+                  if (!bytes.empty()) listener_.Send(peer, bytes);
                 }
 
                 auto crypto_ctx = conn->GetCryptoContext();
@@ -5694,8 +5953,7 @@ class QuicServer {
                 SendAck(conn, pkt.packet_type);
               }
             } else if constexpr (std::is_same_v<T, ConnectionCloseFrame>) {
-              if (conn) {
-                conn->SetState(ConnectionState::Closed);
+              if (conn && conn->TransitionToClosed()) {
                 RemoveConnection(conn->GetLocalConnectionId());
                 QuicConnectionEvent ev;
                 ev.connection = conn;
@@ -5721,7 +5979,7 @@ class QuicServer {
                 auto pkt_out = conn->CreatePacket({resp});
                 auto bytes = conn->SerializePacket(pkt_out);
                 conn->AddBytesSent(bytes.size());
-                listener_.Send(peer, bytes);
+                if (!bytes.empty()) listener_.Send(peer, bytes);
               }
             } else if constexpr (std::is_same_v<T, PathResponseFrame>) {
               if (conn) {
@@ -5748,7 +6006,7 @@ class QuicServer {
                   auto pkt_out = conn->CreatePacket({reset});
                   auto bytes = conn->SerializePacket(pkt_out);
                   conn->AddBytesSent(bytes.size());
-                  listener_.Send(conn->GetPeer(), bytes);
+                  if (!bytes.empty()) listener_.Send(conn->GetPeer(), bytes);
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxDataFrame>) {
@@ -5790,20 +6048,33 @@ class QuicServer {
                   }
                 }
               }
+            } else if constexpr (std::is_same_v<T, MaxStreamsFrame>) {
+              if (conn) {
+                conn->Touch();
+                if (!conn->OnMaxStreams(f)) {
+                  CloseConnectionWithError(
+                      conn, QuicConnection::kFrameEncodingError,
+                      "MAX_STREAMS value exceeds 2^60",
+                      f.unidirectional ? 0x13 : 0x12);
+                }
+              }
             } else if constexpr (std::is_same_v<T, HandshakeDoneFrame>) {
               if (conn) {
-                // RFC 9000 §19.20: A client MUST NOT send HANDSHAKE_DONE; PROTOCOL_VIOLATION (0x0a)
-                auto close_pkt = conn->CreateClosePacket(0x0a, "HANDSHAKE_DONE received by server");
-                auto bytes = conn->SerializePacket(close_pkt);
-                listener_.Send(peer, bytes);
-                conn->SetState(ConnectionState::Closed);
-                RemoveConnection(conn->GetLocalConnectionId());
+                // RFC 9000 §19.20: A client MUST NOT send HANDSHAKE_DONE
+                CloseConnectionWithError(conn,
+                                         QuicConnection::kProtocolViolation,
+                                         "HANDSHAKE_DONE received by server",
+                                         0x1e);
               }
             }
           },
           frame);
+      // Stop processing once the connection has been closed.
+      if (conn && conn->GetState() == ConnectionState::Closed) break;
     }
-    if (conn && pkt.IsAckEliciting()) SendAck(conn, pkt.packet_type);
+    if (conn && conn->GetState() != ConnectionState::Closed &&
+        pkt.IsAckEliciting())
+      SendAck(conn, pkt.packet_type);
   }
 
   std::shared_ptr<QuicConnection> HandleClientHello(
@@ -5817,6 +6088,7 @@ class QuicServer {
     auto conn = std::make_shared<QuicConnection>(local_id, remote_id, peer,
                                                  true, ssl_ctx_, dest_id,
                                                  alpn_protos_, profile_);
+    conn->SetLocalStatelessResetSecret(stateless_reset_secret_);
     conn->SetAutoFlowControl(auto_flow_control_);
     conn->SetState(ConnectionState::Handshaking);
 
@@ -5831,7 +6103,7 @@ class QuicServer {
     for (const auto &pkt : pkts) {
       auto bytes = conn->SerializePacket(pkt);
       conn->AddBytesSent(bytes.size());
-      listener_.Send(peer, bytes);
+      if (!bytes.empty()) listener_.Send(peer, bytes);
     }
 
     internal::Log(LogSeverity::Info, "QuicServer",
@@ -5839,34 +6111,50 @@ class QuicServer {
     return conn;
   }
 
+  /**
+   * @brief Closes a connection because the peer violated the protocol: sends
+   * CONNECTION_CLOSE with a transport error code and removes the connection.
+   */
+  void CloseConnectionWithError(std::shared_ptr<QuicConnection> conn,
+                                uint64_t error_code, const std::string &reason,
+                                uint64_t frame_type = 0) {
+    // Only one thread performs the close, so CONNECTION_CLOSE and the
+    // Closed events are emitted once.
+    if (!conn || !conn->TransitionToClosed()) return;
+    internal::Log(LogSeverity::Warn, "QuicServer",
+                  "Closing connection with error " +
+                      std::to_string(error_code) + ": " + reason);
+    auto close_pkt = conn->CreateClosePacket(error_code, reason, false,
+                                             frame_type);
+    auto bytes = conn->SerializePacket(close_pkt);
+    if (!bytes.empty()) {
+      conn->AddBytesSent(bytes.size());
+      listener_.Send(conn->GetPeer(), bytes);
+    }
+    RemoveConnection(conn->GetLocalConnectionId());
+
+    QuicConnectionEvent ev;
+    ev.connection = conn;
+    ev.state = ConnectionState::Closed;
+    broker_.Publish("connection_events", ev);
+    event_broker_.Publish<ConnectionEvent>(
+        "connection_events",
+        {conn->GetLocalConnectionId(), conn->GetPeer(), ConnectionState::Closed});
+  }
+
   void HandleStreamFrame(std::shared_ptr<QuicConnection> conn,
                          const StreamFrame &frame) {
     if (!conn) return;
 
-    bool is_client_init = IsClientInitiated(frame.stream_id);
-    bool peer_initiated = conn->IsServer() ? is_client_init : !is_client_init;
-    if (!peer_initiated && !IsBidirectional(frame.stream_id)) {
-      return;
-    }
-
-    auto stream = conn->GetOrCreateStream(frame.stream_id);
+    uint64_t error_code = 0;
+    std::string reason;
+    auto stream = conn->ValidateIncomingStreamFrame(frame, error_code, reason);
     if (!stream) {
-      return;
-    }
-
-    if (UINT64_MAX - frame.offset < frame.data.size()) {
-      return;
-    }
-    uint64_t frame_end = frame.offset + frame.data.size();
-    uint64_t stream_max = stream->GetMaxObservedOffset();
-    if (frame_end > stream_max) {
-      uint64_t delta = frame_end - stream_max;
-      if (!conn->CheckAndAddStreamBytesReceived(delta)) {
-        internal::Log(LogSeverity::Error, "QuicServer",
-                      "Connection-level flow control limit exceeded");
-        return;
+      if (error_code != 0) {
+        CloseConnectionWithError(conn, error_code, reason,
+                                 internal::StreamFrameWireType(frame));
       }
-      stream->SetMaxObservedOffset(frame_end);
+      return;
     }
 
     bool ok = stream->OnStreamFrame(frame);
@@ -5909,7 +6197,7 @@ class QuicServer {
             auto pkt = conn->CreatePacket(std::move(frames));
             auto bytes = conn->SerializePacket(pkt);
             conn->AddBytesSent(bytes.size());
-            listener_.Send(conn->GetPeer(), bytes);
+            if (!bytes.empty()) listener_.Send(conn->GetPeer(), bytes);
           }
         }
       }
@@ -5930,7 +6218,7 @@ class QuicServer {
     auto pkt = conn->CreatePacket(std::move(frames), packet_type);
     auto bytes = conn->SerializePacket(pkt);
     conn->AddBytesSent(bytes.size());
-    listener_.Send(conn->GetPeer(), bytes);
+    if (!bytes.empty()) listener_.Send(conn->GetPeer(), bytes);
   }
 
   void RemoveConnection(const ConnectionId &id) {
@@ -5949,7 +6237,9 @@ class QuicServer {
       connections_.erase(it);
 
       for (auto dcid_it = dcid_to_conn_.begin(); dcid_it != dcid_to_conn_.end();) {
-        if (dcid_it->second == conn || !dcid_it->second) {
+        // Only this connection's entries: nullptr entries are in-progress
+        // reservations owned by other threads (released by their guard).
+        if (dcid_it->second == conn) {
           dcid_it = dcid_to_conn_.erase(dcid_it);
         } else {
           ++dcid_it;
@@ -5974,10 +6264,10 @@ class QuicServer {
 
       if (conn->GetState() == ConnectionState::Connected &&
           conn->IsIdle(idle_timeout_)) {
+        if (!conn->TransitionToClosed()) continue;  // closed by another thread
         auto close_pkt = conn->CreateClosePacket(0, "Idle timeout");
         auto bytes = conn->SerializePacket(close_pkt);
-        listener_.Send(conn->GetPeer(), bytes);
-        conn->SetState(ConnectionState::Closed);
+        if (!bytes.empty()) listener_.Send(conn->GetPeer(), bytes);
 
         internal::Log(LogSeverity::Info, "QuicServer",
                       "Connection closed due to idle timeout");
@@ -6007,7 +6297,7 @@ class QuicServer {
           break;
         }
         conn->AddBytesSent(bytes.size());
-        listener_.Send(conn->GetPeer(), bytes);
+        if (!bytes.empty()) listener_.Send(conn->GetPeer(), bytes);
         retransmit_burst++;
         const auto &profile = conn->GetProfile();
         if (profile.pacing_burst_packets > 0 && profile.pacing_delay_us > 0 &&
@@ -6026,8 +6316,9 @@ class QuicServer {
   std::vector<uint8_t> alpn_wire_;
   uint8_t local_cid_len_ = 8;
   std::vector<uint8_t> stateless_reset_secret_ = internal::GenerateRandomBytes(32);
-  std::chrono::steady_clock::time_point last_stateless_reset_time_ =
-      std::chrono::steady_clock::time_point::min();
+  std::mutex stateless_reset_mtx_;
+  std::chrono::steady_clock::time_point last_stateless_reset_time_{};
+  bool stateless_reset_sent_ = false;
   cppudpnet::UdpListener listener_;
   cpppubsub::PubSub event_broker_;
 
@@ -6119,7 +6410,13 @@ class QuicClient {
     SSL_CTX_set_quic_method(ssl_ctx_, &internal::quic_method);
     SSL_CTX_set_keylog_callback(ssl_ctx_, internal::QuicKeylogCallback);
     SSL_CTX_set_ciphersuites(ssl_ctx_, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
-    ApplyTlsConfig(tls_config);
+    try {
+      ApplyTlsConfig(tls_config);
+    } catch (...) {
+      SSL_CTX_free(ssl_ctx_);
+      ssl_ctx_ = nullptr;
+      throw;
+    }
   }
 
   /**
@@ -6152,28 +6449,47 @@ class QuicClient {
    * to accept self-signed certificates without verification.
    */
   void SetAllowSelfSigned(bool allow) {
-    tls_config_.verify_peer = !allow;
-    if (allow) {
-      SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
-    } else {
-      SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
-    }
+    ClientTlsConfig config = tls_config_;
+    config.verify_peer = !allow;
+    // Re-apply the full config so re-enabling verification also loads the
+    // configured or default trust store.
+    ApplyTlsConfig(config);
   }
 
+  /**
+   * @brief Applies TLS verification settings.
+   * @throws std::runtime_error if the CA file/path cannot be loaded.
+   */
   void ApplyTlsConfig(const ClientTlsConfig &config) {
-    tls_config_ = config;
     if (config.verify_peer) {
-      SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
+      // Build a fresh trust store and install it only once it has loaded, so
+      // CAs from a previous config stop being trusted and a failed update
+      // leaves the current store untouched.
+      X509_STORE *store = X509_STORE_new();
+      if (!store) {
+        throw std::runtime_error("Failed to allocate X509 trust store");
+      }
       if (!config.ca_file.empty() || !config.ca_path.empty()) {
         const char *ca_file = config.ca_file.empty() ? nullptr : config.ca_file.c_str();
         const char *ca_path = config.ca_path.empty() ? nullptr : config.ca_path.c_str();
-        SSL_CTX_load_verify_locations(ssl_ctx_, ca_file, ca_path);
-      } else {
-        SSL_CTX_set_default_verify_paths(ssl_ctx_);
+        if (X509_STORE_load_locations(store, ca_file, ca_path) != 1) {
+          X509_STORE_free(store);
+          ERR_clear_error();
+          throw std::runtime_error(
+              "Failed to load CA certificates from " +
+              (config.ca_file.empty() ? config.ca_path : config.ca_file));
+        }
+      } else if (X509_STORE_set_default_paths(store) != 1) {
+        ERR_clear_error();
+        internal::Log(LogSeverity::Warn, "QuicClient",
+                      "Failed to load default CA verify paths");
       }
+      SSL_CTX_set_cert_store(ssl_ctx_, store);  // takes ownership
+      SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
     } else {
       SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
     }
+    tls_config_ = config;
   }
 
   /**
@@ -6328,7 +6644,7 @@ class QuicClient {
       auto close_pkt =
           conn->CreateClosePacket(0, "Client shutting down");
       auto bytes = conn->SerializePacket(close_pkt);
-      sender_.Send(server_address_, bytes);
+      if (!bytes.empty()) sender_.Send(server_address_, bytes);
       conn->SetState(ConnectionState::Closed);
     }
 
@@ -6379,11 +6695,11 @@ class QuicClient {
     auto pkts = new_conn->ProcessCrypto(0, {}, 0);
     for (const auto &pkt : pkts) {
       auto bytes = new_conn->SerializePacket(pkt);
-      if (pkt.packet_type == 1 && bytes.size() < 1200) {
+      if (pkt.packet_type == 1 && !bytes.empty() && bytes.size() < 1200) {
         bytes.resize(1200, 0x00);
       }
       new_conn->AddBytesSent(bytes.size());
-      sender_.Send(host, port, bytes);
+      if (!bytes.empty()) sender_.Send(host, port, bytes);
     }
 
     internal::Log(
@@ -6433,7 +6749,7 @@ class QuicClient {
     auto close_pkt = conn->CreateClosePacket(0, "Client disconnect");
     auto bytes = conn->SerializePacket(close_pkt);
     conn->AddBytesSent(bytes.size());
-    sender_.Send(server_address_, bytes);
+    if (!bytes.empty()) sender_.Send(server_address_, bytes);
     conn->SetState(ConnectionState::Closed);
 
     internal::Log(LogSeverity::Info, "QuicClient", "Disconnected");
@@ -6503,7 +6819,7 @@ class QuicClient {
           conn->IsChallengePending()) {
         dest = conn->GetCandidatePeer();
       }
-      sender_.Send(dest, bytes);
+      if (!bytes.empty()) sender_.Send(dest, bytes);
       burst_count++;
       const auto &profile = conn->GetProfile();
       if (profile.pacing_burst_packets > 0 && profile.pacing_delay_us > 0 &&
@@ -6593,7 +6909,7 @@ class QuicClient {
       auto ping_pkt = conn->CreatePingPacket();
       auto bytes = conn->SerializePacket(ping_pkt);
       conn->AddBytesSent(bytes.size());
-      sender_.Send(server_address_, bytes);
+      if (!bytes.empty()) sender_.Send(server_address_, bytes);
     }
     return true;
   }
@@ -6678,12 +6994,10 @@ class QuicClient {
       bool was_buffered = false;
       if (!conn->DeserializePacket(data, pkt, was_buffered)) {
         if (was_buffered) return;  // Suppress warning, wait for replay
-        if (data.size() >= 21) {
-          uint8_t expected_token[16];
-          internal::DeriveStatelessResetToken(
-              conn->GetRemoteConnectionId(), expected_token);
-          if (std::memcmp(data.data() + data.size() - 16, expected_token, 16) ==
-              0) {
+        {
+          // Compare against the token the server advertised in its
+          // stateless_reset_token transport parameter (RFC 9000 §10.3.1).
+          if (conn->IsStatelessReset(data)) {
             internal::Log(
                 LogSeverity::Info, "QuicClient",
                 "Stateless Reset received from server! Closing connection.");
@@ -6740,11 +7054,11 @@ class QuicClient {
                     pkt.packet_type == 2 ? 2 : (pkt.packet_type == 0 ? 3 : 0));
                 for (const auto &pkt_out : pkts) {
                   auto bytes = conn->SerializePacket(pkt_out);
-                  if (pkt_out.packet_type == 1 && bytes.size() < 1200) {
+                  if (pkt_out.packet_type == 1 && !bytes.empty() && bytes.size() < 1200) {
                     bytes.resize(1200, 0x00);
                   }
                   conn->AddBytesSent(bytes.size());
-                  sender_.Send(server_address_, bytes);
+                  if (!bytes.empty()) sender_.Send(server_address_, bytes);
                 }
 
                 auto crypto_ctx = conn->GetCryptoContext();
@@ -6772,30 +7086,16 @@ class QuicClient {
                 conn->Touch();
                 conn->AddBytesReceived(f.data.size());
 
-                bool is_client_init = IsClientInitiated(f.stream_id);
-                bool peer_initiated = conn->IsServer() ? is_client_init : !is_client_init;
-                if (!peer_initiated && !IsBidirectional(f.stream_id)) {
-                  return;
-                }
-
-                auto stream = conn->GetOrCreateStream(f.stream_id);
+                uint64_t error_code = 0;
+                std::string reason;
+                auto stream =
+                    conn->ValidateIncomingStreamFrame(f, error_code, reason);
                 if (!stream) {
-                  return;
-                }
-
-                if (UINT64_MAX - f.offset < f.data.size()) {
-                  return;
-                }
-                uint64_t frame_end = f.offset + f.data.size();
-                uint64_t stream_max = stream->GetMaxObservedOffset();
-                if (frame_end > stream_max) {
-                  uint64_t delta = frame_end - stream_max;
-                  if (!conn->CheckAndAddStreamBytesReceived(delta)) {
-                    internal::Log(LogSeverity::Error, "QuicClient",
-                                  "Connection-level flow control limit exceeded");
-                    return;
+                  if (error_code != 0) {
+                    CloseConnectionWithError(conn, error_code, reason,
+                                             internal::StreamFrameWireType(f));
                   }
-                  stream->SetMaxObservedOffset(frame_end);
+                  return;
                 }
 
                 bool ok = stream->OnStreamFrame(f);
@@ -6840,7 +7140,7 @@ class QuicClient {
                             conn->CreatePacket(std::move(frames));
                         auto bytes = conn->SerializePacket(pkt_out);
                         conn->AddBytesSent(bytes.size());
-                        sender_.Send(server_address_, bytes);
+                        if (!bytes.empty()) sender_.Send(server_address_, bytes);
                       }
                     }
                   }
@@ -6890,7 +7190,7 @@ class QuicClient {
                 auto pkt_out = conn->CreatePacket({resp});
                 auto bytes = conn->SerializePacket(pkt_out);
                 conn->AddBytesSent(bytes.size());
-                sender_.Send(peer, bytes);
+                if (!bytes.empty()) sender_.Send(peer, bytes);
               }
             } else if constexpr (std::is_same_v<T, PathResponseFrame>) {
               if (conn) {
@@ -6917,7 +7217,7 @@ class QuicClient {
                   auto pkt_out = conn->CreatePacket({reset});
                   auto bytes = conn->SerializePacket(pkt_out);
                   conn->AddBytesSent(bytes.size());
-                  sender_.Send(server_address_, bytes);
+                  if (!bytes.empty()) sender_.Send(server_address_, bytes);
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxDataFrame>) {
@@ -6963,6 +7263,16 @@ class QuicClient {
                   }
                 }
               }
+            } else if constexpr (std::is_same_v<T, MaxStreamsFrame>) {
+              if (conn) {
+                conn->Touch();
+                if (!conn->OnMaxStreams(f)) {
+                  CloseConnectionWithError(
+                      conn, QuicConnection::kFrameEncodingError,
+                      "MAX_STREAMS value exceeds 2^60",
+                      f.unidirectional ? 0x13 : 0x12);
+                }
+              }
             } else if constexpr (std::is_same_v<T, HandshakeDoneFrame>) {
               if (conn) {
                 conn->Touch();
@@ -6976,10 +7286,42 @@ class QuicClient {
             }
           },
           frame);
+      // Stop processing once the connection has been closed.
+      if (conn && conn->GetState() == ConnectionState::Closed) break;
     }
-    if (conn && pkt.IsAckEliciting()) {
+    if (conn && conn->GetState() != ConnectionState::Closed &&
+        pkt.IsAckEliciting()) {
       SendAck(pkt.packet_type);
     }
+  }
+
+  /**
+   * @brief Closes the connection because the server violated the protocol:
+   * sends CONNECTION_CLOSE with a transport error code.
+   */
+  void CloseConnectionWithError(std::shared_ptr<QuicConnection> conn,
+                                uint64_t error_code, const std::string &reason,
+                                uint64_t frame_type = 0) {
+    if (!conn || !conn->TransitionToClosed()) return;
+    internal::Log(LogSeverity::Warn, "QuicClient",
+                  "Closing connection with error " +
+                      std::to_string(error_code) + ": " + reason);
+    auto close_pkt = conn->CreateClosePacket(error_code, reason, false,
+                                             frame_type);
+    auto bytes = conn->SerializePacket(close_pkt);
+    if (!bytes.empty()) {
+      // RFC 9000 §14.1: datagrams carrying a client Initial are padded.
+      if (close_pkt.packet_type == 1 && bytes.size() < 1200) {
+        bytes.resize(1200, 0x00);
+      }
+      conn->AddBytesSent(bytes.size());
+      sender_.Send(server_address_, bytes);
+    }
+
+    QuicConnectionEvent ev;
+    ev.connection = conn;
+    ev.state = ConnectionState::Closed;
+    broker_.Publish("connection_events", ev);
   }
 
   void SendAck(uint8_t packet_type, bool force = false) {
@@ -6997,7 +7339,7 @@ class QuicClient {
     auto pkt = conn->CreatePacket(std::move(frames), packet_type);
     auto bytes = conn->SerializePacket(pkt);
     conn->AddBytesSent(bytes.size());
-    sender_.Send(server_address_, bytes);
+    if (!bytes.empty()) sender_.Send(server_address_, bytes);
   }
 
   void MaintenanceLoopTick() {
@@ -7016,14 +7358,14 @@ class QuicClient {
     size_t retransmit_burst = 0;
     for (auto &pkt : retransmits) {
       auto bytes = conn->SerializePacket(pkt);
-      if (pkt.packet_type == 1 && bytes.size() < 1200) {
+      if (pkt.packet_type == 1 && !bytes.empty() && bytes.size() < 1200) {
         bytes.resize(1200, 0x00);
       }
       if (!conn->CanSend(bytes.size())) {
         break;
       }
       conn->AddBytesSent(bytes.size());
-      sender_.Send(server_address_, bytes);
+      if (!bytes.empty()) sender_.Send(server_address_, bytes);
       retransmit_burst++;
       const auto &profile = conn->GetProfile();
       if (profile.pacing_burst_packets > 0 && profile.pacing_delay_us > 0 &&

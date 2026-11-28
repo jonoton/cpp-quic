@@ -70,8 +70,8 @@ client.SetAlpnProtos({"h3", "h3-29"});
 | Field | Default | Description |
 |-------|---------|-------------|
 | `verify_peer` | `true` | Verify the server certificate and hostname/IP |
-| `ca_file` | *(empty)* | PEM file of trusted CA certificates |
-| `ca_path` | *(empty)* | Directory of trusted CA certificates. If both `ca_file` and `ca_path` are empty, the system default trust store is used. |
+| `ca_file` | *(empty)* | PEM file of trusted CA certificates. The constructor and `SetTlsConfig()` throw `std::runtime_error` if it can't be loaded. |
+| `ca_path` | *(empty)* | Directory of trusted CA certificates (hashed names, as made by `openssl rehash`). Certificates are looked up during verification, so a wrong directory is not reported up front. If both `ca_file` and `ca_path` are empty, the system default trust store is used. |
 | `server_name` | *(empty)* | Name to send as SNI and verify against. Defaults to the `Connect()` host. |
 
 ```cpp
@@ -88,7 +88,10 @@ For local development against a server's auto-generated self-signed certificate,
 
 ```cpp
 client.SetAllowSelfSigned(true);   // same as verify_peer = false
+client.SetAllowSelfSigned(false);  // turns verification back on and reloads the trust store
 ```
+
+Each call to `SetTlsConfig()` builds a fresh trust store, so CAs from an earlier configuration stop being trusted.
 
 > [!WARNING]
 > With verification disabled, the connection is encrypted but not authenticated, so anyone in the network path can impersonate the server. Do not do this in production.
@@ -140,10 +143,19 @@ conn->SetRecvWindowSize(131072);  // 128 KB per stream
 
 ### Send Limits (Sender Side)
 
-The library automatically respects the limits the peer advertises, first in its transport parameters during the handshake and later in `MAX_DATA` and `MAX_STREAM_DATA` frames:
+The library automatically respects the limits the peer advertises, first in its transport parameters during the handshake and later in `MAX_DATA`, `MAX_STREAM_DATA`, and `MAX_STREAMS` frames:
 *   **Stream Send Limit**: A stream buffers writes beyond its send offset limit. The limit starts at the peer's `initial_max_stream_data_*` transport parameter for that stream type (64 KB until the parameters arrive) and grows when a `MAX_STREAM_DATA` frame is received.
 *   **Connection Send Limit**: Stream writes that would exceed the connection-wide limit are held back. The limit starts at the peer's `initial_max_data` (1 MB until the parameters arrive) and grows when a `MAX_DATA` frame is received.
-*   **Stream Count Limit**: `OpenStream()` throws `std::runtime_error` once the peer's `initial_max_streams_bidi` / `initial_max_streams_uni` limit is reached (100 until the parameters arrive). Incoming data that breaks stream directionality rules or exceeds the receive limits is dropped.
+*   **Stream Count Limit**: `OpenStream()` throws `std::runtime_error` once the peer's stream limit is reached. The limit starts at `initial_max_streams_bidi` / `initial_max_streams_uni` (100 until the parameters arrive) and grows when a `MAX_STREAMS` frame arrives.
+
+In the other direction, a peer that breaks the rules gets the connection closed with the RFC 9000 transport error code:
+
+| Violation | Error |
+|-----------|-------|
+| Data beyond the stream or connection receive window, or an offset above 2^62-1 | `FLOW_CONTROL_ERROR` (0x03) |
+| Opening more streams than we advertised | `STREAM_LIMIT_ERROR` (0x04) |
+| Sending on a stream we opened as unidirectional, or on one of our streams we haven't opened yet | `STREAM_STATE_ERROR` (0x05) |
+| `MAX_STREAMS` above 2^60 | `FRAME_ENCODING_ERROR` (0x07) |
 
 Automatic flow control (on by default) consumes received data and sends `MAX_DATA` / `MAX_STREAM_DATA` updates as the receive windows drain. Turn it off with `client.SetAutoFlowControl(false)` to manage reads yourself.
 
@@ -194,7 +206,7 @@ Streams transition through the following states:
 | `HalfClosedRemote` | Remote side sent FIN; can still send |
 | `Closed` | Both directions closed |
 
-## Connection Handshake & 0-RTT (Early Data)
+## Connection Handshake
 
 QUIC connections are established with a TLS 1.3 handshake carried in CRYPTO frames:
 
@@ -208,17 +220,18 @@ QUIC connections are established with a TLS 1.3 handshake carried in CRYPTO fram
 bool ok = client.Connect("server.example.com", 4433, 10000);
 ```
 
-### 0-RTT (Early Data)
+### Sending Before the Handshake Completes (no 0-RTT)
 
-`cpp-quic` supports 0-RTT data, allowing the client to send stream frames before the handshake completes. 0-RTT data is encrypted using keys derived from the server destination Connection ID and sent in 0-RTT packets. 0-RTT packets are coalesced within the initial `ClientHello` datagram.
+0-RTT (early data) is **not supported**. Real 0-RTT keys come from TLS session resumption, which `cpp-quic` does not implement. Outgoing 0-RTT packets are refused and incoming 0-RTT packets are discarded.
 
-To send 0-RTT data, open a stream and send data while the client connection is in the `Handshaking` state:
+You can still call `SendOnStream()` while the connection is `Handshaking`. The data is queued and sent in 1-RTT packets once the handshake has produced 1-RTT keys:
 
 ```cpp
-// This stream frame goes out immediately in a 0-RTT packet
 uint64_t stream_id = client.OpenStream(true);
-client.SendOnStream(stream_id, "Early 0-RTT payload");
+client.SendOnStream(stream_id, "queued until 1-RTT keys are ready");
 ```
+
+Handshake and 1-RTT packets are never protected with the Initial keys, which anyone can derive from the connection ID, and packets protected that way are not accepted. If a packet can't be protected (missing keys or an encryption failure), it is dropped rather than sent in plaintext. A `CONNECTION_CLOSE` sent during the handshake uses the highest level that has keys (Initial or Handshake), as RFC 9000 §10.2.3 requires.
 
 ## Connection Migration & Path Validation
 
@@ -260,7 +273,11 @@ if (client.InitiateKeyUpdate()) {
 
 Under RFC 9000 §10.3, if a node receives a packet for an unknown Connection ID (e.g., after a server crash and restart) and the packet is not an Initial packet, it replies with a **Stateless Reset** packet containing random bytes ending with a 16-byte Stateless Reset Token.
 
-`cpp-quic` automatically generates Stateless Resets for unknown connection IDs, and verifies them on the client side to cleanly terminate connections. Tokens are derived with HKDF from the connection ID and a private per-endpoint secret (see `QuicServer::SetStatelessResetSecret`), so they cannot be guessed from the connection ID alone. Resets are rate-limited and are always smaller than the packet that triggered them, which prevents reset loops and amplification.
+`cpp-quic` automatically generates Stateless Resets for unknown connection IDs, and the client uses them to cleanly terminate connections. Tokens are derived with HKDF from the connection ID and a private 32-byte server secret (see `QuicServer::SetStatelessResetSecret`), so they cannot be guessed from the connection ID alone.
+
+The server advertises each connection's token in the `stateless_reset_token` transport parameter (RFC 9000 §18.2). The client accepts a reset only if the datagram ends with exactly that token (compared in constant time), so a client that never received a token ignores all resets. Resets are rate-limited and are always smaller than the packet that triggered them, which prevents reset loops and amplification.
+
+All random values (connection IDs, path challenges, reset secrets and padding) come from the TLS library's CSPRNG (`RAND_bytes`).
 
 ## Congestion Control
 

@@ -7,7 +7,7 @@
 - **Cross-Platform:** Native support for Windows (`Winsock2`) and POSIX (`poll`).
 - **TLS 1.3 Encryption:** Mandatory TLS handshake, ALPN negotiation, transport parameters exchange, AES-GCM (128/256-bit) packet encryption with AAD and header protection using LibreSSL (default) or a QUIC-capable OpenSSL, and RFC 9001 §6 1-RTT key updates.
 - **Certificate Verification:** Clients verify the server's certificate chain and hostname/IP by default (`ClientTlsConfig`); servers auto-generate a self-signed ECDSA (or RSA) certificate or load your own.
-- **QUIC Protocol:** Configurable-length connection IDs, packet number encoding/decoding (RFC 9000 Appendix A), RFC 9000 compliant ACK ranges (sparse ACKs), retransmission, HANDSHAKE_DONE confirmation, 0-RTT, path validation, and stateless resets.
+- **QUIC Protocol:** Configurable-length connection IDs, packet number encoding/decoding (RFC 9000 Appendix A), RFC 9000 compliant ACK ranges (sparse ACKs), retransmission, HANDSHAKE_DONE confirmation, `MAX_STREAMS`, path validation, and stateless resets.
 - **Multiplexed Streams:** Multiple bidirectional or unidirectional streams over a single connection.
 - **Reliable Delivery:** Packet-level ACK tracking with time-based retransmission.
 - **ALPN Negotiation:** Set custom application protocol identifiers (e.g., `"h3"`) on clients and servers.

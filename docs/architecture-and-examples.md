@@ -64,6 +64,7 @@ When a datagram arrives at the server:
    - **PATH_RESPONSE** → Validate path and update active path status
    - **STOP_SENDING** → Reset stream and send a RESET_STREAM frame
    - **MAX_DATA** / **MAX_STREAM_DATA** → Update flow control send limits and trigger queued packet generation
+   - **MAX_STREAMS** → Raise the peer's stream-count limit
    - **HANDSHAKE_DONE** → Confirm client connection handshake completion (sent by the server once the handshake is confirmed)
 
 Before frames are processed, short-header packets are checked for a flipped Key Phase bit. If it has flipped, the next 1-RTT keys are derived and tried (RFC 9001 §6). Coalesced datagrams are split into their individual packets, and parsing stops at trailing padding.
@@ -75,7 +76,8 @@ The protocol layer bounds resources that a peer could otherwise grow without lim
 - Expanded ACK ranges are capped (65,536 packets per ACK frame) and received-packet history is trimmed (1,024 per packet number space).
 - 1-RTT packets that arrive before keys are ready are buffered, up to 64 packets / 128 KB.
 - Overlapping STREAM and CRYPTO data is trimmed during reassembly to prevent stalls, and closed streams and retired connection-ID mappings are cleaned up.
-- Peer stream limits, stream directionality, and flow-control bounds are enforced. Frames that break them are dropped and logged.
+- Peer stream limits, stream directionality, and flow-control bounds are enforced. Violations close the connection with the matching transport error, and no further frames in that packet are processed.
+- 0-RTT packets are discarded, and 1-RTT data is never protected with Initial keys or sent in plaintext.
 
 ## Included Examples
 
