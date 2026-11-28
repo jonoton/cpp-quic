@@ -154,8 +154,23 @@ In the other direction, a peer that breaks the rules gets the connection closed 
 |-----------|-------|
 | Data beyond the stream or connection receive window, or an offset above 2^62-1 | `FLOW_CONTROL_ERROR` (0x03) |
 | Opening more streams than we advertised | `STREAM_LIMIT_ERROR` (0x04) |
-| Sending on a stream we opened as unidirectional, or on one of our streams we haven't opened yet | `STREAM_STATE_ERROR` (0x05) |
-| `MAX_STREAMS` above 2^60 | `FRAME_ENCODING_ERROR` (0x07) |
+| Sending on (or resetting) a stream we opened as unidirectional, or one of our streams we haven't opened yet | `STREAM_STATE_ERROR` (0x05) |
+| Data beyond a stream's final size, a FIN or `RESET_STREAM` that changes it, or a final size below data already received | `FINAL_SIZE_ERROR` (0x06) |
+| `MAX_STREAMS` above 2^60, or a `NEW_CONNECTION_ID` with `retire_prior_to` above its sequence number | `FRAME_ENCODING_ERROR` (0x07) |
+| Malformed, duplicate, missing or invalid transport parameters (see below) | `TRANSPORT_PARAMETER_ERROR` (0x08) |
+| More active connection IDs than our `active_connection_id_limit` | `CONNECTION_ID_LIMIT_ERROR` (0x09) |
+| Reused connection-ID sequence numbers, retiring an ID never issued or the one in use, `HANDSHAKE_DONE` sent by a client | `PROTOCOL_VIOLATION` (0x0a) |
+
+`RESET_STREAM` final sizes count against connection-level flow control, like stream data.
+
+### Transport Parameter Validation
+
+Each side checks the other's transport parameters when the handshake finishes, and closes with `TRANSPORT_PARAMETER_ERROR` instead of completing the handshake if they are wrong (RFC 9000 §7.3, §7.4, §18.2):
+
+- The parameters must be present, well formed, and contain no duplicates.
+- `initial_source_connection_id` must match the source connection ID of the peer's first Initial packet. A server must echo the client's first destination connection ID in `original_destination_connection_id`. Because both are protected by the TLS handshake, this authenticates the connection IDs.
+- A client must not send server-only parameters (`original_destination_connection_id`, `stateless_reset_token`, `preferred_address`, `retry_source_connection_id`). A server must not send `retry_source_connection_id`, since Retry is not used.
+- Values must be in range: `max_udp_payload_size` ≥ 1200, `ack_delay_exponent` ≤ 20, `max_ack_delay` < 2^14, `active_connection_id_limit` ≥ 2, `initial_max_streams_*` ≤ 2^60.
 
 Automatic flow control (on by default) consumes received data and sends `MAX_DATA` / `MAX_STREAM_DATA` updates as the receive windows drain. Turn it off with `client.SetAutoFlowControl(false)` to manage reads yourself.
 
@@ -222,7 +237,7 @@ bool ok = client.Connect("server.example.com", 4433, 10000);
 
 ### Sending Before the Handshake Completes (no 0-RTT)
 
-0-RTT (early data) is **not supported**. Real 0-RTT keys come from TLS session resumption, which `cpp-quic` does not implement. Outgoing 0-RTT packets are refused and incoming 0-RTT packets are discarded.
+0-RTT (early data) is **not supported**. Real 0-RTT keys come from TLS session resumption, and LibreSSL, the default TLS library, does not implement TLS 1.3 resumption or early data (its `pre_shared_key` extension and `SSL_write_early_data` are stubs). Outgoing 0-RTT packets are refused and incoming 0-RTT packets are discarded.
 
 You can still call `SendOnStream()` while the connection is `Handshaking`. The data is queued and sent in 1-RTT packets once the handshake has produced 1-RTT keys:
 
@@ -231,7 +246,7 @@ uint64_t stream_id = client.OpenStream(true);
 client.SendOnStream(stream_id, "queued until 1-RTT keys are ready");
 ```
 
-Handshake and 1-RTT packets are never protected with the Initial keys, which anyone can derive from the connection ID, and packets protected that way are not accepted. If a packet can't be protected (missing keys or an encryption failure), it is dropped rather than sent in plaintext. A `CONNECTION_CLOSE` sent during the handshake uses the highest level that has keys (Initial or Handshake), as RFC 9000 §10.2.3 requires.
+Handshake and 1-RTT packets are never protected with the Initial keys, which anyone can derive from the connection ID, and packets protected that way are not accepted. If a packet can't be protected (missing keys or an encryption failure), it is dropped rather than sent in plaintext. A `CONNECTION_CLOSE` sent before the handshake completes uses Handshake keys (or Initial keys if there are none yet), since the peer may not have 1-RTT keys yet (RFC 9000 §10.2.3).
 
 ## Connection Migration & Path Validation
 
@@ -239,7 +254,27 @@ Handshake and 1-RTT packets are never protected with the Initial keys, which any
 
 ### Connection ID Routing
 
-The server routes incoming UDP datagrams to active connections based on the packet's Destination Connection ID (DCID), rather than the client's source IP and port.
+The server routes incoming UDP datagrams to active connections based on the packet's Destination Connection ID (DCID), rather than the client's source IP and port. Any of the connection's active connection IDs routes to it.
+
+### Connection IDs and Rotation
+
+Once the handshake completes, each side issues the other spare connection IDs with `NEW_CONNECTION_ID` frames, up to the peer's `active_connection_id_limit` (default 2, capped at 8). Each one carries a stateless reset token: the server derives it from its reset secret, so a restarted server can still reset connections that use it.
+
+Switching to a fresh connection ID stops on-path observers from linking traffic before and after a network change (RFC 9000 §9.5). The old ID is retired with `RETIRE_CONNECTION_ID`, and the peer replaces it with a new one:
+
+```cpp
+// After the client's network changes
+if (!client.RotateConnectionId()) {
+    // The server hasn't supplied a spare connection ID (yet)
+}
+
+// The server can rotate a connection too
+server.RotateConnectionId(conn);
+```
+
+Received `NEW_CONNECTION_ID` frames are checked (no reused sequence numbers or IDs, at most `active_connection_id_limit` active IDs), and `retire_prior_to` is honoured. Retired IDs are confirmed with `RETIRE_CONNECTION_ID`, and if the ID in use is retired, the connection switches to the next one. Retransmitted frames for IDs already retired are ignored.
+
+A stateless reset is accepted only with the token of a connection ID the client has actually used and not retired (RFC 9000 §10.3.1). A reset the server sends for a late packet on a just-retired ID therefore doesn't close a healthy connection. The client also ignores 1-RTT packets that aren't addressed to one of its active connection IDs.
 
 ### Path Validation
 

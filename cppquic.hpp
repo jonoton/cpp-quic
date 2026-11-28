@@ -49,7 +49,7 @@
 namespace cppquic {
 
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 15;
+constexpr int VERSION_MINOR = 16;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -1451,9 +1451,16 @@ struct QuicTransportParameters {
   uint64_t max_ack_delay = 25;
   uint64_t active_connection_id_limit = 2;
   uint8_t stateless_reset_token[16] = {};
+  ConnectionId original_destination_connection_id;
+  ConnectionId initial_source_connection_id;
+  ConnectionId retry_source_connection_id;
 
   bool has_initial_max_data = false;
   bool has_stateless_reset_token = false;
+  bool has_original_destination_connection_id = false;
+  bool has_initial_source_connection_id = false;
+  bool has_retry_source_connection_id = false;
+  bool has_preferred_address = false;
   bool has_initial_max_stream_data_bidi_local = false;
   bool has_initial_max_stream_data_bidi_remote = false;
   bool has_initial_max_stream_data_uni = false;
@@ -1461,28 +1468,60 @@ struct QuicTransportParameters {
   bool has_initial_max_streams_uni = false;
 };
 
+/**
+ * @brief Parses the peer's transport parameters (RFC 9000 §18).
+ * @return False if the encoding is malformed or a parameter appears twice
+ * (both TRANSPORT_PARAMETER_ERROR, §7.4).
+ */
 inline bool ParseTransportParameters(const uint8_t *buf, size_t len,
                                      QuicTransportParameters &params) {
   size_t offset = 0;
+  std::set<uint64_t> seen;
   while (offset < len) {
     uint64_t param_id = 0;
     if (!ReadVarInt(buf, len, offset, param_id)) return false;
     uint64_t param_len = 0;
     if (!ReadVarInt(buf, len, offset, param_len)) return false;
-    if (offset + param_len > len) return false;
+    if (param_len > len - offset) return false;
+    if (!seen.insert(param_id).second) return false;  // duplicate
 
     size_t val_start = offset;
     size_t val_end = offset + param_len;
     offset = val_end;
 
+    // A varint parameter must be exactly one well-formed varint.
     auto read_varint_val = [&](uint64_t &out_val) -> bool {
       size_t vo = val_start;
-      return ReadVarInt(buf, val_end, vo, out_val);
+      return ReadVarInt(buf, val_end, vo, out_val) && vo == val_end;
+    };
+    auto read_cid = [&](ConnectionId &out_cid) -> bool {
+      if (param_len > 20) return false;
+      out_cid.length = static_cast<uint8_t>(param_len);
+      if (param_len) std::memcpy(out_cid.data, buf + val_start, param_len);
+      return true;
     };
 
     switch (param_id) {
+      case 0x00:
+        if (!read_cid(params.original_destination_connection_id)) return false;
+        params.has_original_destination_connection_id = true;
+        break;
+      case 0x0c:
+        if (param_len != 0) return false;  // disable_active_migration
+        break;
+      case 0x0d:
+        params.has_preferred_address = true;
+        break;
+      case 0x0f:
+        if (!read_cid(params.initial_source_connection_id)) return false;
+        params.has_initial_source_connection_id = true;
+        break;
+      case 0x10:
+        if (!read_cid(params.retry_source_connection_id)) return false;
+        params.has_retry_source_connection_id = true;
+        break;
       case 0x01:
-        read_varint_val(params.max_idle_timeout);
+        if (!read_varint_val(params.max_idle_timeout)) return false;
         break;
       case 0x02:
         if (param_len != 16) return false;  // malformed parameter
@@ -1490,50 +1529,108 @@ inline bool ParseTransportParameters(const uint8_t *buf, size_t len,
         params.has_stateless_reset_token = true;
         break;
       case 0x03:
-        read_varint_val(params.max_udp_payload_size);
+        if (!read_varint_val(params.max_udp_payload_size)) return false;
         break;
       case 0x04:
-        if (read_varint_val(params.initial_max_data)) {
+        if (!read_varint_val(params.initial_max_data)) return false;
           params.has_initial_max_data = true;
-        }
         break;
       case 0x05:
-        if (read_varint_val(params.initial_max_stream_data_bidi_local)) {
+        if (!read_varint_val(params.initial_max_stream_data_bidi_local)) return false;
           params.has_initial_max_stream_data_bidi_local = true;
-        }
         break;
       case 0x06:
-        if (read_varint_val(params.initial_max_stream_data_bidi_remote)) {
+        if (!read_varint_val(params.initial_max_stream_data_bidi_remote)) return false;
           params.has_initial_max_stream_data_bidi_remote = true;
-        }
         break;
       case 0x07:
-        if (read_varint_val(params.initial_max_stream_data_uni)) {
+        if (!read_varint_val(params.initial_max_stream_data_uni)) return false;
           params.has_initial_max_stream_data_uni = true;
-        }
         break;
       case 0x08:
-        if (read_varint_val(params.initial_max_streams_bidi)) {
+        if (!read_varint_val(params.initial_max_streams_bidi)) return false;
           params.has_initial_max_streams_bidi = true;
-        }
         break;
       case 0x09:
-        if (read_varint_val(params.initial_max_streams_uni)) {
+        if (!read_varint_val(params.initial_max_streams_uni)) return false;
           params.has_initial_max_streams_uni = true;
-        }
         break;
       case 0x0a:
-        read_varint_val(params.ack_delay_exponent);
+        if (!read_varint_val(params.ack_delay_exponent)) return false;
         break;
       case 0x0b:
-        read_varint_val(params.max_ack_delay);
+        if (!read_varint_val(params.max_ack_delay)) return false;
         break;
       case 0x0e:
-        read_varint_val(params.active_connection_id_limit);
+        if (!read_varint_val(params.active_connection_id_limit)) return false;
         break;
       default:
         break;
     }
+  }
+  return true;
+}
+
+/**
+ * @brief Checks the peer's transport parameters against RFC 9000 §7.3, §7.4
+ * and §18.2. Connection IDs are compared with what was actually seen on the
+ * wire, which authenticates them (they are protected by the TLS handshake).
+ *
+ * @param tp Parsed parameters from the peer.
+ * @param from_server True if the peer is the server.
+ * @param peer_initial_scid Source connection ID of the peer's first Initial.
+ * @param client_original_dcid For a client: the DCID of its first Initial.
+ * @param reason Set to the reason on failure.
+ * @return False on a TRANSPORT_PARAMETER_ERROR.
+ */
+inline bool ValidateTransportParameters(const QuicTransportParameters &tp,
+                                        bool from_server,
+                                        const ConnectionId &peer_initial_scid,
+                                        const ConnectionId &client_original_dcid,
+                                        std::string &reason) {
+  if (!from_server) {
+    if (tp.has_original_destination_connection_id ||
+        tp.has_stateless_reset_token || tp.has_preferred_address ||
+        tp.has_retry_source_connection_id) {
+      reason = "Client sent a server-only transport parameter";
+      return false;
+    }
+  } else {
+    if (!tp.has_original_destination_connection_id ||
+        tp.original_destination_connection_id != client_original_dcid) {
+      reason = "original_destination_connection_id missing or mismatched";
+      return false;
+    }
+    if (tp.has_retry_source_connection_id) {
+      reason = "Unexpected retry_source_connection_id (no Retry was sent)";
+      return false;
+    }
+  }
+  if (!tp.has_initial_source_connection_id ||
+      tp.initial_source_connection_id != peer_initial_scid) {
+    reason = "initial_source_connection_id missing or mismatched";
+    return false;
+  }
+  if (tp.max_udp_payload_size < 1200) {
+    reason = "max_udp_payload_size below 1200";
+    return false;
+  }
+  if (tp.ack_delay_exponent > 20) {
+    reason = "ack_delay_exponent above 20";
+    return false;
+  }
+  if (tp.max_ack_delay >= (UINT64_C(1) << 14)) {
+    reason = "max_ack_delay of 2^14 or more";
+    return false;
+  }
+  if (tp.active_connection_id_limit < 2) {
+    reason = "active_connection_id_limit below 2";
+    return false;
+  }
+  if (tp.initial_max_streams_bidi > (UINT64_C(1) << 60) ||
+      tp.initial_max_streams_uni > (UINT64_C(1) << 60)) {
+    reason = "initial_max_streams above 2^60";
+    return false;
   }
   return true;
 }
@@ -2433,6 +2530,26 @@ class QuicStream {
   }
 
   /**
+   * @brief Returns the stream's final size, if known (from a FIN or a
+   * RESET_STREAM, RFC 9000 §4.5).
+   */
+  bool GetFinalSize(uint64_t &out) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!fin_received_) return false;
+    out = fin_offset_;
+    return true;
+  }
+
+  /**
+   * @brief Records the final size carried by a RESET_STREAM frame.
+   */
+  void SetFinalSize(uint64_t final_size) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    fin_received_ = true;
+    fin_offset_ = final_size;
+  }
+
+  /**
    * @brief Gets the total number of bytes sent on this stream.
    * @return The send byte offset.
    */
@@ -3062,6 +3179,11 @@ class QuicConnection {
     congestion_controller_ = CreateCongestionController(
         profile.cc_algorithm, profile.max_datagram_size, profile.max_cwnd);
     max_send_data_ = profile.initial_max_data;
+    if (!is_server) client_original_dcid_ = remote_id;
+    local_cids_[0].id = local_id;
+    peer_cids_[0].id = remote_id;
+    peer_cids_[0].used = true;
+    if (is_server) peer_initial_scid_ = remote_id;
 
     crypto_ctx_ = std::make_shared<QuicCryptoContext>();
     SSL_CTX *ctx = custom_ctx ? custom_ctx : internal::GetClientSSLContext();
@@ -3268,15 +3390,27 @@ class QuicConnection {
    * @brief Gets remote connection ID.
    * @return Remote ConnectionId.
    */
-  ConnectionId GetRemoteConnectionId() const { return remote_connection_id_; }
+  ConnectionId GetRemoteConnectionId() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return remote_connection_id_;
+  }
 
   /**
-   * @brief Sets remote connection ID.
+   * @brief Sets remote connection ID (the peer's handshake connection ID,
+   * sequence number 0).
    * @param id Connection ID.
    */
   void SetRemoteConnectionId(const ConnectionId &id) {
     std::lock_guard<std::mutex> lock(mtx_);
     remote_connection_id_ = id;
+    auto it = peer_cids_.find(0);
+    if (it != peer_cids_.end()) it->second.id = id;
+    if (!is_server_ && !peer_initial_scid_set_) {
+      // The SCID of the server's first Initial, checked against its
+      // initial_source_connection_id transport parameter.
+      peer_initial_scid_ = id;
+      peer_initial_scid_set_ = true;
+    }
   }
 
   /**
@@ -3993,8 +4127,15 @@ class QuicConnection {
           return pkts;
         }
       }
+      if (!ProcessPeerTransportParametersLocked()) {
+        // Don't complete the handshake: drop this flight (for a client, its
+        // Finished) so the peer never sees a completed handshake, and let
+        // the caller close with the pending TRANSPORT_PARAMETER_ERROR.
+        for (const auto &p : pkts) sent_packets_.erase(p.packet_number);
+        pkts.clear();
+        return pkts;
+      }
       crypto_ctx_->handshake_complete = true;
-      ProcessPeerTransportParametersLocked();
       if (is_server_ && !handshake_done_sent_) {
         handshake_done_sent_ = true;
         pkts.push_back(CreatePacketLocked({HandshakeDoneFrame{}}, 0));
@@ -4226,8 +4367,12 @@ class QuicConnection {
     std::lock_guard<std::mutex> lock(mtx_);
     // Send at the highest encryption level we have keys for (RFC 9000
     // §10.2.3), so a close during the handshake still reaches the peer.
+    // 1-RTT only once the handshake is complete: before that the peer may
+    // not have 1-RTT keys yet, but it always has the Handshake keys.
     uint8_t packet_type = 0;
-    if (crypto_ctx_ && crypto_ctx_->write_key.empty()) {
+    if (crypto_ctx_ && (crypto_ctx_->write_key.empty() ||
+                        (!crypto_ctx_->handshake_complete &&
+                         !crypto_ctx_->handshake_write_key.empty()))) {
       packet_type = crypto_ctx_->handshake_write_key.empty() ? 1 : 2;
     }
 
@@ -4800,26 +4945,48 @@ class QuicConnection {
   std::map<int, std::map<uint64_t, std::vector<uint8_t>>> crypto_rx_ooo_;
 
  public:
-  void ProcessPeerTransportParametersLocked() {
-    if (!crypto_ctx_ || !crypto_ctx_->ssl) return;
+  /**
+   * @brief Parses, validates and applies the peer's transport parameters.
+   * @return False on a TRANSPORT_PARAMETER_ERROR; the reason is then stored
+   * as the pending close error (see TakePendingCloseError()).
+   */
+  bool ProcessPeerTransportParametersLocked() {
+    if (!crypto_ctx_ || !crypto_ctx_->ssl) return true;
     const uint8_t *data = nullptr;
     size_t len = 0;
     SSL_get_peer_quic_transport_params(crypto_ctx_->ssl, &data, &len);
-    if (!data || len == 0) return;
+
+    auto fail = [this](const std::string &why) {
+      internal::Log(LogSeverity::Error, "QuicConnection",
+                    "Invalid peer transport parameters: " + why);
+      pending_close_code_ = kTransportParameterError;
+      pending_close_reason_ = why;
+      return false;
+    };
+    if (!data || len == 0) {
+      return fail("missing quic_transport_parameters");
+    }
 
     QuicTransportParameters tp;
     if (!ParseTransportParameters(data, len, tp)) {
-      internal::Log(LogSeverity::Warn, "QuicConnection",
-                    "Failed to parse peer transport parameters");
-      return;
+      return fail("malformed or duplicate transport parameter");
+    }
+    std::string why;
+    if (!ValidateTransportParameters(tp, !is_server_, peer_initial_scid_,
+                                     client_original_dcid_, why)) {
+      return fail(why);
     }
 
     peer_transport_params_ = tp;
     peer_transport_params_received_ = true;
 
     if (tp.has_stateless_reset_token && !is_server_) {
-      std::memcpy(peer_stateless_reset_token_, tp.stateless_reset_token, 16);
-      has_peer_stateless_reset_token_ = true;
+      // The token belongs to the server's handshake connection ID (seq 0).
+      auto it = peer_cids_.find(0);
+      if (it != peer_cids_.end()) {
+        std::memcpy(it->second.token, tp.stateless_reset_token, 16);
+        it->second.has_token = true;
+      }
     }
 
     if (tp.has_initial_max_data) {
@@ -4859,11 +5026,27 @@ class QuicConnection {
         }
       }
     }
+    return true;
   }
 
-  void ProcessPeerTransportParameters() {
+  /**
+   * @brief Returns (and clears) a transport error detected while processing
+   * the handshake, such as an invalid transport parameter. The caller must
+   * close the connection with it.
+   */
+  bool TakePendingCloseError(uint64_t &error_code, std::string &reason) {
     std::lock_guard<std::mutex> lock(mtx_);
-    ProcessPeerTransportParametersLocked();
+    if (pending_close_code_ == 0) return false;
+    error_code = pending_close_code_;
+    reason = std::move(pending_close_reason_);
+    pending_close_code_ = 0;
+    pending_close_reason_.clear();
+    return true;
+  }
+
+  bool ProcessPeerTransportParameters() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return ProcessPeerTransportParametersLocked();
   }
 
   const QuicTransportParameters &GetPeerTransportParameters() const {
@@ -4909,6 +5092,7 @@ class QuicConnection {
   void SetLocalStatelessResetSecret(const std::vector<uint8_t> &secret) {
     {
       std::lock_guard<std::mutex> lock(mtx_);
+      cid_reset_secret_ = secret;
       internal::DeriveStatelessResetToken(local_connection_id_, secret,
                                           local_stateless_reset_token_);
       has_local_stateless_reset_token_ = true;
@@ -4934,8 +5118,10 @@ class QuicConnection {
    */
   void SetPeerStatelessResetToken(const uint8_t token[16]) {
     std::lock_guard<std::mutex> lock(mtx_);
-    std::memcpy(peer_stateless_reset_token_, token, 16);
-    has_peer_stateless_reset_token_ = true;
+    auto it = peer_cids_.find(0);
+    if (it == peer_cids_.end()) return;
+    std::memcpy(it->second.token, token, 16);
+    it->second.has_token = true;
   }
 
   /**
@@ -4944,68 +5130,273 @@ class QuicConnection {
    */
   bool IsStatelessReset(const std::vector<uint8_t> &data) const {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (!has_peer_stateless_reset_token_ || data.size() < 21) return false;
-    return CRYPTO_memcmp(data.data() + data.size() - 16,
-                         peer_stateless_reset_token_, 16) == 0;
+    if (data.size() < 21) return false;
+    const uint8_t *tail = data.data() + data.size() - 16;
+    // RFC 9000 §10.3.1: only tokens of connection IDs we have used and not
+    // retired. A retired ID's token must not match: a reordered packet sent
+    // before a rotation can legitimately draw a reset for it.
+    for (const auto &[seq, pc] : peer_cids_) {
+      if (pc.used && pc.has_token &&
+          CRYPTO_memcmp(tail, pc.token, 16) == 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  /// RFC 9000 §20.1 transport error codes used by stream frame validation.
+  // ---- Connection ID management (RFC 9000 §5.1) --------------------------
+
+  /// Most connection IDs we keep issued to the peer at once.
+  static constexpr size_t kMaxIssuedConnectionIds = 8;
+
+  /**
+   * @brief Returns true if `id` is one of our active (unretired) connection
+   * IDs, so packets carrying it belong to this connection.
+   */
+  bool IsLocalConnectionId(const ConnectionId &id) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    for (const auto &[seq, lc] : local_cids_) {
+      if (lc.id == id) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @brief Issues NEW_CONNECTION_ID frames until the peer holds as many of
+   * our connection IDs as its active_connection_id_limit allows (capped at
+   * kMaxIssuedConnectionIds). Frames are queued and go out with the next
+   * 1-RTT packets.
+   * @return The number of connection IDs issued.
+   */
+  size_t IssueConnectionIds() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    uint64_t peer_limit = peer_transport_params_received_
+                              ? peer_transport_params_.active_connection_id_limit
+                              : 2;
+    size_t target = static_cast<size_t>(
+        std::min<uint64_t>(peer_limit, kMaxIssuedConnectionIds));
+    size_t issued = 0;
+    // RFC 9000 §5.1.1: no NEW_CONNECTION_ID with zero-length IDs.
+    if (local_connection_id_.length == 0) return 0;
+    auto in_use = [this](const ConnectionId &id) {
+      if (id == local_connection_id_) return true;
+      for (const auto &[seq, lc] : local_cids_) {
+        if (lc.id == id) return true;
+      }
+      return false;
+    };
+    while (local_cids_.size() < target) {
+      LocalCid lc;
+      bool unique = false;
+      // Short IDs (down to 1 byte) can collide; give up after a few tries.
+      for (int attempt = 0; attempt < 16 && !unique; ++attempt) {
+        lc.id = internal::GenerateConnectionId(local_connection_id_.length);
+        unique = !in_use(lc.id);
+      }
+      if (!unique) break;
+      uint64_t seq = next_local_cid_seq_++;
+      if (!cid_reset_secret_.empty()) {
+        internal::DeriveStatelessResetToken(lc.id, cid_reset_secret_, lc.token);
+      } else {
+        internal::SecureRandomBytes(lc.token, 16);
+      }
+      local_cids_[seq] = lc;
+
+      NewConnectionIdFrame f;
+      f.sequence_number = seq;
+      f.retire_prior_to = 0;
+      f.connection_id = lc.id;
+      f.stateless_reset_token.assign(lc.token, lc.token + 16);
+      pending_packets_.push_back({std::move(f)});
+      ++issued;
+    }
+    return issued;
+  }
+
+  /**
+   * @brief Handles a NEW_CONNECTION_ID frame (RFC 9000 §19.15).
+   * Stores the connection ID, retires those below retire_prior_to (queuing
+   * RETIRE_CONNECTION_ID frames) and switches away from a retired ID.
+   * @return False on a protocol error (error_code/reason set).
+   */
+  bool OnNewConnectionId(const NewConnectionIdFrame &f, uint64_t &error_code,
+                         std::string &reason) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (f.retire_prior_to > f.sequence_number) {
+      error_code = kFrameEncodingError;
+      reason = "NEW_CONNECTION_ID retire_prior_to exceeds sequence number";
+      return false;
+    }
+    if (f.stateless_reset_token.size() != 16) {
+      error_code = kFrameEncodingError;
+      reason = "NEW_CONNECTION_ID without a 16-byte reset token";
+      return false;
+    }
+
+    auto existing = peer_cids_.find(f.sequence_number);
+    if (existing != peer_cids_.end()) {
+      // A retransmission must repeat exactly the same values.
+      if (existing->second.id != f.connection_id ||
+          (existing->second.has_token &&
+           std::memcmp(existing->second.token,
+                       f.stateless_reset_token.data(), 16) != 0)) {
+        error_code = kProtocolViolation;
+        reason = "NEW_CONNECTION_ID reuses a sequence number";
+        return false;
+      }
+    } else if (retired_peer_seqs_.count(f.sequence_number)) {
+      // Retransmission of one we already retired (and sent RETIRE for): the
+      // frame was fully handled the first time, so ignore all of it,
+      // including its retire_prior_to.
+      return true;
+    } else {
+      for (const auto &[seq, pc] : peer_cids_) {
+        if (pc.id == f.connection_id) {
+          error_code = kProtocolViolation;
+          reason = "NEW_CONNECTION_ID reuses a connection ID";
+          return false;
+        }
+      }
+      if (f.sequence_number < peer_retire_prior_to_) {
+        // Already retired by an earlier retire_prior_to: retire at once.
+        QueueRetireConnectionIdLocked(f.sequence_number);
+      } else {
+        PeerCid pc;
+        pc.id = f.connection_id;
+        std::memcpy(pc.token, f.stateless_reset_token.data(), 16);
+        pc.has_token = true;
+        peer_cids_[f.sequence_number] = pc;
+      }
+    }
+
+    if (f.retire_prior_to > peer_retire_prior_to_) {
+      peer_retire_prior_to_ = f.retire_prior_to;
+      for (auto it = peer_cids_.begin();
+           it != peer_cids_.end() && it->first < peer_retire_prior_to_;) {
+        QueueRetireConnectionIdLocked(it->first);
+        it = peer_cids_.erase(it);
+      }
+      // Seqs below retire_prior_to are recognised by the bound itself.
+      retired_peer_seqs_.erase(
+          retired_peer_seqs_.begin(),
+          retired_peer_seqs_.lower_bound(peer_retire_prior_to_));
+      if (active_peer_cid_seq_ < peer_retire_prior_to_ && !peer_cids_.empty()) {
+        SwitchActivePeerCidLocked(peer_cids_.begin()->first);
+      }
+    }
+
+    if (peer_cids_.size() > profile_.active_connection_id_limit) {
+      error_code = kConnectionIdLimitError;
+      reason = "Peer exceeded active_connection_id_limit";
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * @brief Handles a RETIRE_CONNECTION_ID frame (RFC 9000 §19.16) and issues
+   * a replacement connection ID.
+   * @param f The frame.
+   * @param packet_dcid The DCID of the packet that carried the frame.
+   * @return False on a protocol error (error_code/reason set).
+   */
+  bool OnRetireConnectionId(const RetireConnectionIdFrame &f,
+                            const ConnectionId &packet_dcid,
+                            uint64_t &error_code, std::string &reason) {
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      if (f.sequence_number >= next_local_cid_seq_) {
+        error_code = kProtocolViolation;
+        reason = "RETIRE_CONNECTION_ID for a sequence number never issued";
+        return false;
+      }
+      auto it = local_cids_.find(f.sequence_number);
+      if (it == local_cids_.end()) return true;  // already retired
+      if (it->second.id == packet_dcid) {
+        error_code = kProtocolViolation;
+        reason = "RETIRE_CONNECTION_ID for the connection ID in use";
+        return false;
+      }
+      local_cids_.erase(it);
+    }
+    IssueConnectionIds();
+    return true;
+  }
+
+  /**
+   * @brief Switches the destination connection ID used for outgoing packets
+   * to an unused one from the peer, and retires the old one. Use after a
+   * network change so on-path observers can't link the two paths.
+   * @return False if the peer has not supplied a spare connection ID.
+   */
+  bool RotateRemoteConnectionId() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    // Any unused spare will do; they may have arrived out of order.
+    auto next = peer_cids_.end();
+    for (auto it = peer_cids_.begin(); it != peer_cids_.end(); ++it) {
+      if (it->first != active_peer_cid_seq_ && !it->second.used) {
+        next = it;
+        break;
+      }
+    }
+    if (next == peer_cids_.end()) return false;
+    uint64_t old_seq = active_peer_cid_seq_;
+    SwitchActivePeerCidLocked(next->first);
+    peer_cids_.erase(old_seq);
+    retired_peer_seqs_.insert(old_seq);
+    QueueRetireConnectionIdLocked(old_seq);
+    return true;
+  }
+
+  /// Number of the peer's connection IDs we hold (including the active one).
+  size_t GetPeerConnectionIdCount() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return peer_cids_.size();
+  }
+
+  /// Number of our connection IDs the peer may use (including the first).
+  size_t GetLocalConnectionIdCount() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return local_cids_.size();
+  }
+
+  /// RFC 9000 §20.1 transport error codes.
   static constexpr uint64_t kFlowControlError = 0x03;
   static constexpr uint64_t kStreamLimitError = 0x04;
   static constexpr uint64_t kStreamStateError = 0x05;
+  static constexpr uint64_t kFinalSizeError = 0x06;
   static constexpr uint64_t kFrameEncodingError = 0x07;
+  static constexpr uint64_t kTransportParameterError = 0x08;
+  static constexpr uint64_t kConnectionIdLimitError = 0x09;
   static constexpr uint64_t kProtocolViolation = 0x0a;
 
   /**
    * @brief Validates an incoming STREAM frame and returns its stream.
    *
-   * Checks stream directionality, the local stream limit, and stream- and
-   * connection-level flow control (RFC 9000 §4.1, §4.6, §19.8). On success,
-   * connection-level received bytes are accounted for.
+   * Checks stream directionality, the local stream limit, stream- and
+   * connection-level flow control and the final size (RFC 9000 §4.1, §4.5,
+   * §4.6, §19.8). On success, connection-level received bytes are accounted
+   * for.
    *
    * @param frame The received STREAM frame.
    * @param error_code Set to a transport error code if the frame violates
-   * the protocol; the caller must then close the connection.
+   * the protocol; the caller must then close the connection. Left 0 when the
+   * frame is simply ignored (late data for a stream already cleaned up).
    * @param reason Set to a human-readable reason on error.
-   * @return The target stream, or nullptr on error.
+   * @return The target stream, or nullptr on error or when ignored.
    */
   std::shared_ptr<QuicStream> ValidateIncomingStreamFrame(
       const StreamFrame &frame, uint64_t &error_code, std::string &reason) {
     error_code = 0;
     reason.clear();
 
-    bool is_client_init = IsClientInitiated(frame.stream_id);
-    bool peer_initiated = is_server_ ? is_client_init : !is_client_init;
-    if (!peer_initiated && !IsBidirectional(frame.stream_id)) {
+    if (IsLocallyInitiated(frame.stream_id) &&
+        !IsBidirectional(frame.stream_id)) {
       error_code = kStreamStateError;
       reason = "STREAM frame on locally initiated unidirectional stream";
       return nullptr;
     }
 
-    // A peer can never create a locally initiated stream. Look it up once
-    // under the lock and use that object, so a concurrent cleanup can't make
-    // us re-create it.
-    std::shared_ptr<QuicStream> local_stream;
-    if (!peer_initiated) {
-      bool allocated = false;
-      {
-        std::lock_guard<std::mutex> lock(mtx_);
-        auto it = streams_.find(frame.stream_id);
-        if (it != streams_.end()) local_stream = it->second;
-        allocated = (frame.stream_id >> 2) < next_stream_bidi_sequence_;
-      }
-      if (!local_stream) {
-        if (allocated) {
-          return nullptr;  // closed and cleaned up already: ignore late data
-        }
-        // RFC 9000 §19.8: a stream we have not opened yet.
-        error_code = kStreamStateError;
-        reason = "STREAM frame for a locally initiated stream not yet opened";
-        return nullptr;
-      }
-    }
-
-    constexpr uint64_t kMaxStreamOffset = (UINT64_C(1) << 62) - 1;
     if (frame.offset > kMaxStreamOffset ||
         frame.data.size() > kMaxStreamOffset - frame.offset) {
       error_code = kFlowControlError;
@@ -5014,16 +5405,27 @@ class QuicConnection {
     }
     uint64_t frame_end = frame.offset + frame.data.size();
 
-    auto stream = local_stream ? local_stream : GetOrCreateStream(frame.stream_id);
-    if (!stream) {
-      error_code = kStreamLimitError;
-      reason = "Peer exceeded the advertised stream limit";
-      return nullptr;
-    }
+    auto stream = FindStreamForPeerFrame(frame.stream_id, error_code, reason);
+    if (!stream) return nullptr;
 
     if (frame_end > stream->GetMaxRecvOffset()) {
       error_code = kFlowControlError;
       reason = "Stream-level flow control limit exceeded";
+      return nullptr;
+    }
+
+    // RFC 9000 §4.5: once the final size is known it can't change, and no
+    // data may lie beyond it.
+    uint64_t final_size = 0;
+    if (stream->GetFinalSize(final_size)) {
+      if (frame_end > final_size || (frame.fin && frame_end != final_size)) {
+        error_code = kFinalSizeError;
+        reason = "STREAM frame conflicts with the stream's final size";
+        return nullptr;
+      }
+    } else if (frame.fin && frame_end < stream->GetMaxObservedOffset()) {
+      error_code = kFinalSizeError;
+      reason = "FIN is below data already received";
       return nullptr;
     }
 
@@ -5039,11 +5441,149 @@ class QuicConnection {
     return stream;
   }
 
+  /**
+   * @brief Validates an incoming RESET_STREAM frame (RFC 9000 §4.5, §19.4)
+   * and records its final size. Same contract as ValidateIncomingStreamFrame.
+   */
+  std::shared_ptr<QuicStream> ValidateResetStream(const ResetStreamFrame &frame,
+                                                  uint64_t &error_code,
+                                                  std::string &reason) {
+    error_code = 0;
+    reason.clear();
+
+    if (IsLocallyInitiated(frame.stream_id) &&
+        !IsBidirectional(frame.stream_id)) {
+      error_code = kStreamStateError;
+      reason = "RESET_STREAM for a locally initiated unidirectional stream";
+      return nullptr;
+    }
+    if (frame.final_size > kMaxStreamOffset) {
+      error_code = kFinalSizeError;
+      reason = "RESET_STREAM final size exceeds 2^62-1";
+      return nullptr;
+    }
+
+    auto stream = FindStreamForPeerFrame(frame.stream_id, error_code, reason);
+    if (!stream) return nullptr;
+
+    if (frame.final_size > stream->GetMaxRecvOffset()) {
+      error_code = kFlowControlError;
+      reason = "RESET_STREAM final size exceeds the stream window";
+      return nullptr;
+    }
+    uint64_t known = 0;
+    uint64_t stream_max = stream->GetMaxObservedOffset();
+    if ((stream->GetFinalSize(known) && known != frame.final_size) ||
+        frame.final_size < stream_max) {
+      error_code = kFinalSizeError;
+      reason = "RESET_STREAM final size conflicts with data received";
+      return nullptr;
+    }
+
+    // The final size counts against connection flow control (§4.5).
+    if (frame.final_size > stream_max) {
+      if (!CheckAndAddStreamBytesReceived(frame.final_size - stream_max)) {
+        error_code = kFlowControlError;
+        reason = "Connection-level flow control limit exceeded";
+        return nullptr;
+      }
+      stream->SetMaxObservedOffset(frame.final_size);
+    }
+    stream->SetFinalSize(frame.final_size);
+    return stream;
+  }
+
  private:
+  static constexpr uint64_t kMaxStreamOffset = (UINT64_C(1) << 62) - 1;
+
+  // Error found while processing the handshake, for the caller to close with.
+  uint64_t pending_close_code_ = 0;
+  std::string pending_close_reason_;
+  // Client only: DCID of its first Initial, which the server must echo in
+  // original_destination_connection_id.
+  ConnectionId client_original_dcid_;
+  // SCID of the peer's first Initial (RFC 9000 §7.3).
+  ConnectionId peer_initial_scid_;
+  bool peer_initial_scid_set_ = false;
+  // The peer's sequence numbers we retired ourselves at or above
+  // peer_retire_prior_to_, so retransmitted NEW_CONNECTION_IDs for them are
+  // recognised (§19.15).
+  std::set<uint64_t> retired_peer_seqs_;
+
+  // Connection IDs (RFC 9000 §5.1). Sequence 0 is the handshake ID.
+  struct LocalCid {
+    ConnectionId id;
+    uint8_t token[16] = {};
+  };
+  struct PeerCid {
+    ConnectionId id;
+    uint8_t token[16] = {};
+    bool has_token = false;  // seq 0's token comes from transport params
+    bool used = false;       // we have sent packets to it
+  };
+  std::map<uint64_t, LocalCid> local_cids_;  // ours, not yet retired
+  uint64_t next_local_cid_seq_ = 1;
+  std::vector<uint8_t> cid_reset_secret_;
+  std::map<uint64_t, PeerCid> peer_cids_;    // the peer's, not yet retired
+  uint64_t peer_retire_prior_to_ = 0;
+  uint64_t active_peer_cid_seq_ = 0;
+
+  void SwitchActivePeerCidLocked(uint64_t seq) {
+    auto &pc = peer_cids_.at(seq);
+    pc.used = true;
+    active_peer_cid_seq_ = seq;
+    remote_connection_id_ = pc.id;
+  }
+
+  void QueueRetireConnectionIdLocked(uint64_t seq) {
+    RetireConnectionIdFrame r;
+    r.sequence_number = seq;
+    pending_packets_.push_back({r});
+  }
+
+  bool IsLocallyInitiated(uint64_t stream_id) const {
+    bool is_client_init = IsClientInitiated(stream_id);
+    return is_server_ ? !is_client_init : is_client_init;
+  }
+
+  /**
+   * @brief Finds the stream a peer frame refers to. A peer can open its own
+   * streams (subject to our stream limit) but never one of ours: a locally
+   * initiated stream must already exist. Looks the stream up once under the
+   * lock so a concurrent cleanup can't make us re-create it.
+   */
+  std::shared_ptr<QuicStream> FindStreamForPeerFrame(uint64_t stream_id,
+                                                     uint64_t &error_code,
+                                                     std::string &reason) {
+    if (IsLocallyInitiated(stream_id)) {
+      std::shared_ptr<QuicStream> stream;
+      bool allocated = false;
+      {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto it = streams_.find(stream_id);
+        if (it != streams_.end()) stream = it->second;
+        uint64_t next = IsBidirectional(stream_id) ? next_stream_bidi_sequence_
+                                                   : next_stream_uni_sequence_;
+        allocated = (stream_id >> 2) < next;
+      }
+      if (!stream && !allocated) {
+        // RFC 9000 §19.8: a stream we have not opened yet.
+        error_code = kStreamStateError;
+        reason = "Frame for a locally initiated stream not yet opened";
+      }
+      // !stream && allocated: closed and cleaned up already, ignore.
+      return stream;
+    }
+    auto stream = GetOrCreateStream(stream_id);
+    if (!stream) {
+      error_code = kStreamLimitError;
+      reason = "Peer exceeded the advertised stream limit";
+    }
+    return stream;
+  }
+
   uint8_t local_stateless_reset_token_[16] = {};
   bool has_local_stateless_reset_token_ = false;
-  uint8_t peer_stateless_reset_token_[16] = {};
-  bool has_peer_stateless_reset_token_ = false;
   QuicTransportParameters peer_transport_params_;
   bool peer_transport_params_received_ = false;
   uint64_t peer_max_streams_bidi_ = 100;
@@ -5697,6 +6237,20 @@ class QuicServer {
   }
 
   /**
+   * @brief Switches a connection to a fresh connection ID from the client
+   * and retires the old one (RFC 9000 §5.1.2).
+   * @return False if not connected or the client supplied no spare ID.
+   */
+  bool RotateConnectionId(std::shared_ptr<QuicConnection> conn) {
+    if (!conn || conn->GetState() != ConnectionState::Connected ||
+        !conn->RotateRemoteConnectionId()) {
+      return false;
+    }
+    SendPendingPackets(conn);
+    return true;
+  }
+
+  /**
    * @brief Initiates an RFC 9001 §6 key update on a connection.
    * @param conn The target connection.
    * @param send_ping If true, immediately sends an ACK-eliciting PING packet
@@ -5736,7 +6290,8 @@ class QuicServer {
             ConnectionId candidate;
             candidate.length = len;
             std::memcpy(candidate.data, data.data() + 1, len);
-            if (c->GetLocalConnectionId() == candidate) {
+            // Any of the connection's active IDs routes to it.
+            if (c->IsLocalConnectionId(candidate)) {
               conn = c;
               conn_id = candidate;
               break;
@@ -5901,12 +6456,22 @@ class QuicServer {
                   if (!bytes.empty()) listener_.Send(peer, bytes);
                 }
 
+                uint64_t hs_error = 0;
+                std::string hs_reason;
+                if (conn->TakePendingCloseError(hs_error, hs_reason)) {
+                  CloseConnectionWithError(conn, hs_error, hs_reason);
+                  return;
+                }
+
                 auto crypto_ctx = conn->GetCryptoContext();
                 if (crypto_ctx && crypto_ctx->handshake_complete &&
                     conn->GetState() == ConnectionState::Handshaking) {
                   conn->SetState(ConnectionState::Connected);
                   internal::Log(LogSeverity::Info, "QuicServer",
                                 "Handshake complete. Server ready.");
+                  // Give the client spare connection IDs (RFC 9000 §5.1.1).
+                  conn->IssueConnectionIds();
+                  SendPendingPackets(conn);
                   QuicConnectionEvent ev;
                   ev.connection = conn;
                   ev.state = ConnectionState::Connected;
@@ -5966,9 +6531,14 @@ class QuicServer {
               }
             } else if constexpr (std::is_same_v<T, ResetStreamFrame>) {
               if (conn) {
-                auto stream = conn->GetStream(f.stream_id);
+                conn->Touch();
+                uint64_t error_code = 0;
+                std::string reason;
+                auto stream = conn->ValidateResetStream(f, error_code, reason);
                 if (stream) {
                   stream->Reset(f.error_code);
+                } else if (error_code != 0) {
+                  CloseConnectionWithError(conn, error_code, reason, 0x04);
                 }
               }
             } else if constexpr (std::is_same_v<T, PathChallengeFrame>) {
@@ -6046,6 +6616,40 @@ class QuicServer {
                                     "flow_control_handler threw unknown exception");
                     }
                   }
+                }
+              }
+            } else if constexpr (std::is_same_v<T, NewConnectionIdFrame>) {
+              if (conn) {
+                conn->Touch();
+                uint64_t ec = 0;
+                std::string why;
+                if (pkt.packet_type != 0) {
+                  // RFC 9000 §12.4: only allowed in 1-RTT packets here.
+                  CloseConnectionWithError(conn,
+                                           QuicConnection::kProtocolViolation,
+                                           "NEW_CONNECTION_ID outside 1-RTT",
+                                           0x18);
+                } else if (!conn->OnNewConnectionId(f, ec, why)) {
+                  CloseConnectionWithError(conn, ec, why, 0x18);
+                } else {
+                  SendPendingPackets(conn);
+                }
+              }
+            } else if constexpr (std::is_same_v<T, RetireConnectionIdFrame>) {
+              if (conn) {
+                conn->Touch();
+                uint64_t ec = 0;
+                std::string why;
+                if (pkt.packet_type != 0) {
+                  CloseConnectionWithError(conn,
+                                           QuicConnection::kProtocolViolation,
+                                           "RETIRE_CONNECTION_ID outside 1-RTT",
+                                           0x19);
+                } else if (!conn->OnRetireConnectionId(f, pkt.connection_id,
+                                                       ec, why)) {
+                  CloseConnectionWithError(conn, ec, why, 0x19);
+                } else {
+                  SendPendingPackets(conn);
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxStreamsFrame>) {
@@ -6896,6 +7500,21 @@ class QuicClient {
   }
 
   /**
+   * @brief Switches to a fresh connection ID from the server and retires the
+   * old one (RFC 9000 §5.1.2), e.g. after the client's network changed.
+   * @return False if not connected or the server supplied no spare ID.
+   */
+  bool RotateConnectionId() {
+    auto conn = GetConnection();
+    if (!conn || conn->GetState() != ConnectionState::Connected ||
+        !conn->RotateRemoteConnectionId()) {
+      return false;
+    }
+    SendPendingPackets();
+    return true;
+  }
+
+  /**
    * @brief Initiates an RFC 9001 §6 key update on the active connection.
    * @param send_ping If true, immediately sends an ACK-eliciting PING packet
    * protected with the new keys to trigger peer rotation and acknowledgment.
@@ -6989,6 +7608,17 @@ class QuicClient {
       }
     }
 
+    if (is_short && conn && !conn->IsLocalConnectionId(conn_id)) {
+      // Not addressed to one of our active connection IDs (e.g. one the
+      // server retired): only a stateless reset can legitimately look so.
+      if (conn->IsStatelessReset(data)) {
+        internal::Log(LogSeverity::Info, "QuicClient",
+                      "Stateless Reset received from server! Closing connection.");
+        conn->SetState(ConnectionState::Closed);
+      }
+      return;
+    }
+
     QuicPacket pkt;
     if (conn) {
       bool was_buffered = false;
@@ -7045,6 +7675,7 @@ class QuicClient {
                 // Server source connection ID is updated in the connection only
                 // during handshake
                 if (conn->GetState() == ConnectionState::Handshaking &&
+                    pkt.packet_type == 1 &&
                     !pkt.source_connection_id.IsZero()) {
                   conn->SetRemoteConnectionId(pkt.source_connection_id);
                 }
@@ -7061,12 +7692,22 @@ class QuicClient {
                   if (!bytes.empty()) sender_.Send(server_address_, bytes);
                 }
 
+                uint64_t hs_error = 0;
+                std::string hs_reason;
+                if (conn->TakePendingCloseError(hs_error, hs_reason)) {
+                  CloseConnectionWithError(conn, hs_error, hs_reason);
+                  return;
+                }
+
                 auto crypto_ctx = conn->GetCryptoContext();
                 if (crypto_ctx && crypto_ctx->handshake_complete &&
                     conn->GetState() == ConnectionState::Handshaking) {
                   conn->SetState(ConnectionState::Connected);
                   internal::Log(LogSeverity::Info, "QuicClient",
                                 "Handshake complete. Connected to server");
+                  // Give the server spare connection IDs (RFC 9000 §5.1.1).
+                  conn->IssueConnectionIds();
+                  SendPendingPackets();
 
                   QuicConnectionEvent ev;
                   ev.connection = conn;
@@ -7177,9 +7818,14 @@ class QuicClient {
               }
             } else if constexpr (std::is_same_v<T, ResetStreamFrame>) {
               if (conn) {
-                auto stream = conn->GetStream(f.stream_id);
+                conn->Touch();
+                uint64_t error_code = 0;
+                std::string reason;
+                auto stream = conn->ValidateResetStream(f, error_code, reason);
                 if (stream) {
                   stream->Reset(f.error_code);
+                } else if (error_code != 0) {
+                  CloseConnectionWithError(conn, error_code, reason, 0x04);
                 }
               }
             } else if constexpr (std::is_same_v<T, PathChallengeFrame>) {
@@ -7261,6 +7907,40 @@ class QuicClient {
                       }
                     });
                   }
+                }
+              }
+            } else if constexpr (std::is_same_v<T, NewConnectionIdFrame>) {
+              if (conn) {
+                conn->Touch();
+                uint64_t ec = 0;
+                std::string why;
+                if (pkt.packet_type != 0) {
+                  // RFC 9000 §12.4: only allowed in 1-RTT packets here.
+                  CloseConnectionWithError(conn,
+                                           QuicConnection::kProtocolViolation,
+                                           "NEW_CONNECTION_ID outside 1-RTT",
+                                           0x18);
+                } else if (!conn->OnNewConnectionId(f, ec, why)) {
+                  CloseConnectionWithError(conn, ec, why, 0x18);
+                } else {
+                  SendPendingPackets();
+                }
+              }
+            } else if constexpr (std::is_same_v<T, RetireConnectionIdFrame>) {
+              if (conn) {
+                conn->Touch();
+                uint64_t ec = 0;
+                std::string why;
+                if (pkt.packet_type != 0) {
+                  CloseConnectionWithError(conn,
+                                           QuicConnection::kProtocolViolation,
+                                           "RETIRE_CONNECTION_ID outside 1-RTT",
+                                           0x19);
+                } else if (!conn->OnRetireConnectionId(f, pkt.connection_id,
+                                                       ec, why)) {
+                  CloseConnectionWithError(conn, ec, why, 0x19);
+                } else {
+                  SendPendingPackets();
                 }
               }
             } else if constexpr (std::is_same_v<T, MaxStreamsFrame>) {
