@@ -61,7 +61,7 @@ double send_speed = tracker.GetSendThroughputBytesPerSec();
 double recv_speed = tracker.GetRecvThroughputBytesPerSec();
 ```
 
-The tracker uses low-frequency background polling of stats and has virtually zero performance overhead on the hot path.
+The tracker polls stats on a background thread (every 100 ms by default; pass a second constructor argument such as `std::chrono::milliseconds(250)` to change it), so it adds almost nothing to the hot path.
 
 ## Formatting Helpers
 

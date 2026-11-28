@@ -146,6 +146,7 @@ void RunServer() {
 
 void RunClient() {
   QuicClient client;
+  client.SetAllowSelfSigned(true);  // demo server uses a self-signed cert
   auto profile = QuicProfile::HighThroughput();
   profile.initial_max_data = flow_control_limit;
   profile.initial_max_stream_data = flow_control_limit;

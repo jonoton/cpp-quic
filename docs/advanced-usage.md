@@ -20,6 +20,8 @@ A typical client connects to a server, opens streams, and sends/receives data.
 
 int main() {
     cppquic::QuicClient client;
+    // Needed only when the server uses a self-signed certificate (e.g. local testing)
+    client.SetAllowSelfSigned(true);
 
     client.SetStreamDataHandler(
         [](uint64_t stream_id, const std::vector<uint8_t>& data, bool fin) {
@@ -58,6 +60,40 @@ You can configure the application-layer protocols offered by the client during t
 ```cpp
 client.SetAlpnProtos({"h3", "h3-29"});
 ```
+
+## TLS Configuration & Certificate Verification
+
+`QuicClient` verifies the server's certificate chain **and** its name by default. The name is the `Connect()` host unless `server_name` is set. DNS names are sent as SNI and checked against the certificate. IP addresses (IPv4 or IPv6, with or without `[...]` brackets) are checked against the certificate's IP SAN and are not sent as SNI. The handshake fails, and `Connect()` returns `false`, if verification fails.
+
+`ClientTlsConfig` controls verification:
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `verify_peer` | `true` | Verify the server certificate and hostname/IP |
+| `ca_file` | *(empty)* | PEM file of trusted CA certificates |
+| `ca_path` | *(empty)* | Directory of trusted CA certificates. If both `ca_file` and `ca_path` are empty, the system default trust store is used. |
+| `server_name` | *(empty)* | Name to send as SNI and verify against. Defaults to the `Connect()` host. |
+
+```cpp
+cppquic::ClientTlsConfig tls;
+tls.ca_file = "/etc/myapp/ca.pem";
+tls.server_name = "quic.example.com";   // e.g. when connecting by IP address
+
+cppquic::QuicClient client(tls);        // or: client.SetTlsConfig(tls);
+client.Start();
+client.Connect("203.0.113.10", 4433);
+```
+
+For local development against a server's auto-generated self-signed certificate, turn verification off:
+
+```cpp
+client.SetAllowSelfSigned(true);   // same as verify_peer = false
+```
+
+> [!WARNING]
+> With verification disabled, the connection is encrypted but not authenticated, so anyone in the network path can impersonate the server. Do not do this in production.
+
+Clients can also present a certificate for client authentication with `client.SetCertificate(cert_path, key_path)`. Like the server, the client uses TLS 1.3 only, with the AES-GCM cipher suites.
 
 ## Multi-Stream Transfer
 
@@ -104,9 +140,12 @@ conn->SetRecvWindowSize(131072);  // 128 KB per stream
 
 ### Send Limits (Sender Side)
 
-The library automatically respects flow control limits advertised by the peer via incoming `MAX_DATA` and `MAX_STREAM_DATA` frames:
-*   **Stream Send Limit**: A stream will buffer/block writes that exceed the stream send offset limit. This limit starts at 64 KB and is updated when a `MAX_STREAM_DATA` frame is received.
-*   **Connection Send Limit**: The connection blocks/limits stream writes that would exceed the connection-wide data limit. This limit starts at 1 MB and is updated when a `MAX_DATA` frame is received.
+The library automatically respects the limits the peer advertises, first in its transport parameters during the handshake and later in `MAX_DATA` and `MAX_STREAM_DATA` frames:
+*   **Stream Send Limit**: A stream buffers writes beyond its send offset limit. The limit starts at the peer's `initial_max_stream_data_*` transport parameter for that stream type (64 KB until the parameters arrive) and grows when a `MAX_STREAM_DATA` frame is received.
+*   **Connection Send Limit**: Stream writes that would exceed the connection-wide limit are held back. The limit starts at the peer's `initial_max_data` (1 MB until the parameters arrive) and grows when a `MAX_DATA` frame is received.
+*   **Stream Count Limit**: `OpenStream()` throws `std::runtime_error` once the peer's `initial_max_streams_bidi` / `initial_max_streams_uni` limit is reached (100 until the parameters arrive). Incoming data that breaks stream directionality rules or exceeds the receive limits is dropped.
+
+Automatic flow control (on by default) consumes received data and sends `MAX_DATA` / `MAX_STREAM_DATA` updates as the receive windows drain. Turn it off with `client.SetAutoFlowControl(false)` to manage reads yourself.
 
 You can inspect the connection-level flow control limits:
 
@@ -157,11 +196,12 @@ Streams transition through the following states:
 
 ## Connection Handshake & 0-RTT (Early Data)
 
-QUIC connections are established via a 1-RTT handshake:
+QUIC connections are established with a TLS 1.3 handshake carried in CRYPTO frames:
 
-1. **Client** sends a `ClientHello` (Initial packet) with its source connection ID.
-2. **Server** responds with a `ServerHello` (Handshake packet) containing its own connection ID.
-3. **Connection** transitions to `Connected` state.
+1. **Client** sends its `ClientHello` in an Initial packet, padded to at least 1200 bytes (RFC 9000 §14.1), with its source connection ID and transport parameters.
+2. **Server** responds with Initial (`ServerHello`) and Handshake (certificate, `Finished`) packets containing its own connection ID and transport parameters.
+3. **Client** verifies the certificate (see [TLS Configuration](#tls-configuration--certificate-verification)) and sends its `Finished`.
+4. **Server** marks the handshake confirmed and sends a `HANDSHAKE_DONE` frame. Both sides apply the peer's transport parameters and move to `Connected`.
 
 ```cpp
 // Connect with a custom timeout (default 5 seconds)
@@ -202,19 +242,33 @@ if (conn) {
 }
 ```
 
+## Key Updates
+
+Once the handshake is complete, either endpoint can rotate its 1-RTT packet protection keys (RFC 9001 §6). The Key Phase bit in the short header flips, the next secrets are derived with HKDF-Expand-Label `"quic ku"` (RFC 9001 §6.1), and the previous read keys are kept briefly to decrypt reordered packets. The peer's key updates are detected and followed automatically.
+
+```cpp
+// Rotate keys and send a PING protected with the new keys (default)
+if (client.InitiateKeyUpdate()) {
+    std::cout << "Key phase: " << client.GetKeyPhase()
+              << ", updates: " << client.GetKeyUpdateCount() << std::endl;
+}
+```
+
+`InitiateKeyUpdate()` returns `false` if the handshake is not complete or a previous key update has not been acknowledged yet (see `QuicConnection::IsKeyUpdatePendingAck()`). On the server, use `server.InitiateKeyUpdate(conn)`.
+
 ## Stateless Resets
 
 Under RFC 9000 §10.3, if a node receives a packet for an unknown Connection ID (e.g., after a server crash and restart) and the packet is not an Initial packet, it replies with a **Stateless Reset** packet containing random bytes ending with a 16-byte Stateless Reset Token.
 
-`cpp-quic` automatically generates Stateless Resets for unknown connection IDs, and verifies them on the client side to cleanly terminate connections.
+`cpp-quic` automatically generates Stateless Resets for unknown connection IDs, and verifies them on the client side to cleanly terminate connections. Tokens are derived with HKDF from the connection ID and a private per-endpoint secret (see `QuicServer::SetStatelessResetSecret`), so they cannot be guessed from the connection ID alone. Resets are rate-limited and are always smaller than the packet that triggered them, which prevents reset loops and amplification.
 
 ## Congestion Control
 
 `cpp-quic` supports multiple congestion control algorithms to adjust data transmission rates according to network congestion and packet loss.
 
 The following algorithms are available via the `CongestionControlAlgorithm` enum:
-- `CongestionControlAlgorithm::NewReno` (Default): Implements standard QUIC congestion control and packet pacing (RFC 9002).
-- `CongestionControlAlgorithm::Cubic`: Implements CUBIC congestion control using a cubic window growth function.
+- `CongestionControlAlgorithm::Cubic` (Default): Implements CUBIC congestion control using a cubic window growth function, clamped to the profile's `max_cwnd`.
+- `CongestionControlAlgorithm::NewReno`: Implements standard QUIC congestion control and packet pacing (RFC 9002).
 - `CongestionControlAlgorithm::ConstantWindow`: Disables dynamic pacing by maintaining a large fixed congestion window (useful for benchmarks or controlled high-speed networks).
 
 ### Setting Congestion Control
@@ -347,7 +401,7 @@ To close a connection gracefully:
 client.Disconnect();  // Sends CONNECTION_CLOSE frame
 ```
 
-The server can also close connections, which will be received by the client and trigger state transitions.
+The server can also close connections, which will be received by the client and trigger state transitions. Transport-level closes (frame type `0x1c`) and application-level closes (frame type `0x1d`) are kept separate on the wire.
 
 <hr>
 [< Previous: Basic Usage](./basic-usage.html) | [🏠 Home](./) | [Next: Performance Metrics >](./performance-metrics.html)

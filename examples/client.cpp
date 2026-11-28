@@ -6,6 +6,9 @@
 
 int main() {
   cppquic::QuicClient client;
+  // The example server uses an auto-generated self-signed certificate, so
+  // peer verification (on by default) must be disabled for this demo.
+  client.SetAllowSelfSigned(true);
 
   client.SetStreamDataHandler(
       [](uint64_t stream_id, const std::vector<uint8_t> &data, bool fin) {

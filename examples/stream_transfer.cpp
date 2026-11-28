@@ -100,6 +100,7 @@ int main() {
 
   // Client
   cppquic::QuicClient client;
+  client.SetAllowSelfSigned(true);  // demo server uses a self-signed cert
   std::atomic<uint64_t> client_bytes_received{0};
 
   client.SetStreamDataHandler(

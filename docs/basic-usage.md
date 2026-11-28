@@ -118,6 +118,20 @@ cppquic::SetLogger([](cppquic::LogSeverity severity, const std::string& classNam
 
 ## Server Configuration
 
+### TLS Certificate
+On construction the server generates a self-signed certificate (ECDSA prime256v1 by default) so it works out of the box. Clients verify certificates by default, so they must call `SetAllowSelfSigned(true)` to connect to it (see [Advanced Usage](./advanced-usage.html#tls-configuration--certificate-verification)).
+
+```cpp
+// Bind address and self-signed certificate type can be chosen at construction
+cppquic::QuicServer server(4433, "0.0.0.0", cppquic::SelfSignedCertType::RSA);
+
+// For production, load a real certificate chain and private key (PEM).
+// Throws std::runtime_error if a file cannot be loaded or the key does not match.
+server.SetCertificate("server.crt", "server.key");
+```
+
+The server negotiates TLS 1.3 only, with the `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384` cipher suites.
+
 ### ALPN Configuration
 Configure the application-layer protocols supported by the server (default: `{"h3"}`).
 
@@ -150,6 +164,53 @@ Configure the kernel socket receive and send buffers.
 ```cpp
 server.SetRecvBufferSize(262144);  // 256 KB
 server.SetSendBufferSize(262144);  // 256 KB
+```
+
+### Connection IDs
+Locally issued connection IDs are 8 bytes by default. Any length from 1 to 20 bytes can be used; other values fall back to 8.
+
+```cpp
+server.SetLocalCidLength(16);
+```
+
+### Stateless Reset Secret
+Stateless reset tokens are derived from the connection ID and a private 32-byte secret, which is random by default. Set a fixed secret if a restarted server, or another server in a cluster, needs to produce the same tokens. Keep the secret private.
+
+```cpp
+server.SetStatelessResetSecret(my_32_byte_secret);
+```
+
+Stateless resets are rate-limited (at most one every 20 ms) and are never larger than the packet that triggered them.
+
+### Flow Control
+Automatic flow control is on by default: received stream data is consumed and `MAX_DATA` / `MAX_STREAM_DATA` updates are sent as the windows drain. You can also be told when the peer opens up more send credit:
+
+```cpp
+server.SetAutoFlowControl(true);  // default
+
+server.SetFlowControlHandler([](std::shared_ptr<cppquic::QuicConnection> conn) {
+    // The peer raised a send limit on this connection: resume sending
+});
+```
+
+## Inspecting Connections
+
+```cpp
+size_t n = server.GetActiveConnectionCount();
+for (const auto& conn : server.GetConnections()) {
+    std::cout << conn->GetPeer().ToString() << std::endl;
+}
+auto conn = server.GetConnection(connection_id);  // look up by connection ID
+```
+
+## Key Updates
+After the handshake completes, either side can rotate 1-RTT packet protection keys (RFC 9001 §6). By default, a PING protected with the new keys is sent right away so the peer rotates too. The call returns `false` if the handshake has not finished or the previous update has not been acknowledged yet.
+
+```cpp
+bool rotated = server.InitiateKeyUpdate(conn);       // sends a PING
+bool rotated2 = server.InitiateKeyUpdate(conn, false); // rotate without a PING
+std::cout << "Key phase: " << conn->GetKeyPhase()
+          << ", updates: " << conn->GetKeyUpdateCount() << std::endl;
 ```
 
 <hr>
